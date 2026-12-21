@@ -52,6 +52,10 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
+  implementation(libs.kotlinx.coroutines.android)
+
+  // ADB client (envío de comandos/intents a la tele)
+  implementation(libs.dadb)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

@@ -2,26 +2,84 @@ package com.romandev.firetvcast.ui.main
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.romandev.firetvcast.data.DataRepository
-import com.romandev.firetvcast.ui.main.MainScreenUiState.Success
-import kotlinx.coroutines.flow.SharingStarted
+import com.romandev.firetvcast.data.AdbClient
+import com.romandev.firetvcast.data.AdbDeviceDiscovery
+import com.romandev.firetvcast.data.TvHostStore
+import dadb.AdbAuthException
+import dadb.AdbConnectException
+import dadb.AdbTimeoutException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
-class MainScreenViewModel(dataRepository: DataRepository) : ViewModel() {
-  val uiState: StateFlow<MainScreenUiState> =
-    dataRepository.data
-      .map<List<String>, MainScreenUiState>(::Success)
-      .catch { emit(MainScreenUiState.Error(it)) }
-      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MainScreenUiState.Loading)
+class MainScreenViewModel(
+  private val adbClient: AdbClient,
+  private val deviceDiscovery: AdbDeviceDiscovery,
+  private val tvHostStore: TvHostStore,
+) : ViewModel() {
+
+  private val _tvHost = MutableStateFlow(tvHostStore.get())
+  val tvHost: StateFlow<String?> = _tvHost.asStateFlow()
+
+  private val _discoveryState = MutableStateFlow<DiscoveryState>(DiscoveryState.Idle)
+  val discoveryState: StateFlow<DiscoveryState> = _discoveryState.asStateFlow()
+
+  private val _adbTestState = MutableStateFlow<AdbTestState>(AdbTestState.Idle)
+  val adbTestState: StateFlow<AdbTestState> = _adbTestState.asStateFlow()
+
+  fun discoverTv() {
+    _discoveryState.value = DiscoveryState.Searching
+    viewModelScope.launch {
+      val found = deviceDiscovery.discover()
+      _discoveryState.value = if (found.isEmpty()) {
+        DiscoveryState.Empty
+      } else {
+        DiscoveryState.Found(found)
+      }
+    }
+  }
+
+  fun selectTvHost(host: String) {
+    tvHostStore.set(host)
+    _tvHost.value = host
+    _discoveryState.value = DiscoveryState.Idle
+    _adbTestState.value = AdbTestState.Idle
+  }
+
+  fun testAdbConnection() {
+    val host = _tvHost.value ?: return
+    _adbTestState.value = AdbTestState.Testing
+    viewModelScope.launch {
+      _adbTestState.value = adbClient.testConnection(host).fold(
+        onSuccess = { detail -> AdbTestState.Success(detail) },
+        onFailure = { throwable -> AdbTestState.Failure(friendlyMessageFor(throwable), throwable.toString()) },
+      )
+    }
+  }
+
+  private fun friendlyMessageFor(throwable: Throwable): String = when (throwable) {
+    is AdbAuthException ->
+      "La tele pidió autorizar esta conexión. Revisa su pantalla, acepta el diálogo (marca " +
+        "\"Permitir siempre\") y vuelve a intentar."
+    is AdbTimeoutException ->
+      "La tele no respondió a tiempo. Revisa que esté encendida y vuelve a intentar."
+    is AdbConnectException ->
+      "No se pudo conectar con la tele. Revisa que esté encendida y en la misma red Wi-Fi."
+    else -> "Ocurrió un error inesperado (${throwable::class.simpleName})."
+  }
 }
 
-sealed interface MainScreenUiState {
-  object Loading : MainScreenUiState
+sealed interface DiscoveryState {
+  object Idle : DiscoveryState
+  object Searching : DiscoveryState
+  object Empty : DiscoveryState
+  data class Found(val hosts: List<String>) : DiscoveryState
+}
 
-  data class Error(val throwable: Throwable) : MainScreenUiState
-
-  data class Success(val data: List<String>) : MainScreenUiState
+sealed interface AdbTestState {
+  object Idle : AdbTestState
+  object Testing : AdbTestState
+  data class Success(val detail: String) : AdbTestState
+  data class Failure(val friendlyMessage: String, val detail: String) : AdbTestState
 }

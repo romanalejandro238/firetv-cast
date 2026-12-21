@@ -1,46 +1,131 @@
 package com.romandev.firetvcast.data
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Un servidor/mirror de video encontrado en una página (ej. sitios de streaming con varios). */
+data class ServerOption(val label: String, val url: String)
+
+sealed interface ResolveOutcome {
+  /** [referer] es la página desde la que se encontró [mediaUrl]; no nulo si hace falta mandar el
+   * video por el proxy local (ver [MediaProxyServer]) para que el CDN lo acepte. */
+  data class Resolved(val mediaUrl: String, val referer: String? = null) : ResolveOutcome
+  data class Servers(val servers: List<ServerOption>) : ResolveOutcome
+  data class Failed(val error: Throwable) : ResolveOutcome
+}
 
 interface UrlResolver {
   /**
-   * Si [pageUrl] ya es un enlace directo a un archivo de video, lo devuelve tal cual. Si es una
-   * página web, la carga en un WebView oculto y espera a que la página pida alguno de esos
-   * archivos para extraer el enlace real del video (igual a cómo Web Video Caster resuelve el
-   * link real antes de mandarlo a la tele).
+   * Si [pageUrl] ya es un enlace directo a un archivo de video, lo devuelve resuelto. Si es una
+   * página, la carga en un WebView oculto: si pide un archivo directo, resuelto; si en vez de eso
+   * tiene una lista de servidores/mirrors (típico de sitios de streaming — el reproductor real
+   * está escondido hasta que el usuario elige uno), devuelve la lista para que el usuario (o quien
+   * llame esta función) decida cuál probar.
    */
-  suspend fun resolveDirectMediaUrl(pageUrl: String): Result<String>
+  suspend fun resolve(pageUrl: String): ResolveOutcome
+
+  /** Prueba un servidor/mirror específico de la lista. */
+  suspend fun resolveServer(serverUrl: String): ResolveOutcome
 }
 
 class WebViewUrlResolver(private val context: Context) : UrlResolver {
 
-  override suspend fun resolveDirectMediaUrl(pageUrl: String): Result<String> {
-    if (isDirectMediaUrl(pageUrl)) return Result.success(pageUrl)
-    return runCatching {
-      withTimeout(RESOLVE_TIMEOUT_MS) {
-        withContext(Dispatchers.Main) { resolveViaWebView(pageUrl) }
+  override suspend fun resolve(pageUrl: String): ResolveOutcome {
+    if (isDirectMediaUrl(pageUrl)) return ResolveOutcome.Resolved(pageUrl)
+    return try {
+      when (val probe = withContext(Dispatchers.Main) { probePage(pageUrl) }) {
+        is PageProbeResult.DirectMedia -> ResolveOutcome.Resolved(probe.url, referer = pageUrl)
+        is PageProbeResult.Servers -> ResolveOutcome.Servers(probe.servers)
+        null -> ResolveOutcome.Failed(TimeoutException("Timed out waiting for $PAGE_PROBE_TIMEOUT_MS ms"))
       }
+    } catch (e: Exception) {
+      ResolveOutcome.Failed(e)
     }
   }
 
-  private suspend fun resolveViaWebView(pageUrl: String): String =
+  override suspend fun resolveServer(serverUrl: String): ResolveOutcome =
+    watchForDirectMedia(serverUrl, SERVER_TIMEOUT_MS).fold(
+      onSuccess = { ResolveOutcome.Resolved(it, referer = serverUrl) },
+      onFailure = { ResolveOutcome.Failed(it) },
+    )
+
+  private suspend fun watchForDirectMedia(url: String, timeoutMs: Long): Result<String> =
+    runCatching {
+      withTimeout(timeoutMs) { withContext(Dispatchers.Main) { awaitDirectMediaRequest(url) } }
+    }
+
+  /** Carga [pageUrl] y, en paralelo, espera a que: (a) pida un archivo directo, o (b) termine de
+   * cargar y se le pueda extraer una lista de servidores del DOM. Lo que pase primero gana. */
+  private suspend fun probePage(pageUrl: String): PageProbeResult? =
+    withTimeoutOrNull(PAGE_PROBE_TIMEOUT_MS) {
+      suspendCancellableCoroutine { continuation ->
+        val mainHandler = Handler(Looper.getMainLooper())
+        val webView = WebView(context)
+        webView.settings.javaScriptEnabled = true
+        webView.settings.domStorageEnabled = true
+        val userAgent = webView.settings.userAgentString
+        val finished = AtomicBoolean(false)
+
+        fun finish(result: PageProbeResult?) {
+          if (!finished.compareAndSet(false, true)) return
+          mainHandler.post {
+            webView.stopLoading()
+            webView.destroy()
+          }
+          if (continuation.isActive) continuation.resume(result)
+        }
+
+        webView.webViewClient =
+          object : WebViewClient() {
+            override fun shouldInterceptRequest(
+              view: WebView,
+              request: WebResourceRequest,
+            ): WebResourceResponse? {
+              val requestUrl = request.url.toString()
+              if (looksLikeMedia(request, pageUrl, userAgent)) finish(PageProbeResult.DirectMedia(requestUrl))
+              return null
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+              view.evaluateJavascript(EXTRACT_SERVERS_JS) { rawResult ->
+                if (finished.get()) return@evaluateJavascript
+                val servers = parseServerOptions(rawResult)
+                // Si no se encuentran servidores, se deja correr: quizás la petición directa
+                // todavía llega antes de que se acabe el tiempo del probe.
+                if (servers.isNotEmpty()) finish(PageProbeResult.Servers(servers))
+              }
+            }
+          }
+
+        continuation.invokeOnCancellation { finish(null) }
+        mainHandler.post { webView.loadUrl(pageUrl) }
+      }
+    }
+
+  private suspend fun awaitDirectMediaRequest(url: String): String =
     suspendCancellableCoroutine { continuation ->
       val mainHandler = Handler(Looper.getMainLooper())
       val webView = WebView(context)
       webView.settings.javaScriptEnabled = true
       webView.settings.domStorageEnabled = true
+      val userAgent = webView.settings.userAgentString
       val finished = AtomicBoolean(false)
 
       fun finish(resolvedUrl: String?) {
@@ -59,20 +144,138 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
             request: WebResourceRequest,
           ): WebResourceResponse? {
             val requestUrl = request.url.toString()
-            if (isDirectMediaUrl(requestUrl)) finish(requestUrl)
+            if (looksLikeMedia(request, url, userAgent)) finish(requestUrl)
             return null
           }
         }
 
       continuation.invokeOnCancellation { finish(null) }
-      mainHandler.post { webView.loadUrl(pageUrl) }
+      mainHandler.post { webView.loadUrl(url) }
     }
+
+  /**
+   * Decide si una petición es, en el fondo, un archivo de video/audio real, usando dos señales:
+   * 1. La extensión de la URL (rápido, cubre el caso simple).
+   * 2. Si la extensión no es claramente un archivo estático (css/js/imagen/fuente) y no es la
+   *    navegación principal de la página, se leen los primeros bytes de la respuesta real y se
+   *    comparan contra las firmas conocidas de HLS/MP4/WebM — esto detecta video aunque el sitio
+   *    le ponga una extensión falsa a propósito (ej. segmentos nombrados ".html" para despistar
+   *    herramientas como esta; visto en vivo contra animeflv.or.at/player.zilla-networks.com).
+   */
+  private fun looksLikeMedia(request: WebResourceRequest, pageUrl: String, userAgent: String): Boolean {
+    val requestUrl = request.url.toString()
+    if (isDirectMediaUrl(requestUrl)) return true
+    if (request.isForMainFrame) return false
+    if (!request.method.equals("GET", ignoreCase = true)) return false
+    if (isSafeToSkip(requestUrl)) return false
+    return probeContentSignature(requestUrl, referer = pageUrl, userAgent = userAgent)
+  }
+
+  private fun isSafeToSkip(url: String): Boolean {
+    val path = runCatching { Uri.parse(url).path }.getOrNull() ?: return false
+    return STATIC_ASSET_EXTENSIONS.any { path.endsWith(it, ignoreCase = true) }
+  }
+
+  /** Pide solo los primeros bytes de [url] (Range) y los compara contra firmas conocidas de
+   * HLS (#EXTM3U), MP4 (caja "ftyp") y WebM/Matroska (cabecera EBML). Se manda Referer y
+   * User-Agent iguales a los de la página para parecer la misma petición que haría el WebView. */
+  private fun probeContentSignature(url: String, referer: String, userAgent: String): Boolean {
+    var connection: HttpURLConnection? = null
+    return try {
+      connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = SIGNATURE_PROBE_TIMEOUT_MS
+        readTimeout = SIGNATURE_PROBE_TIMEOUT_MS
+        setRequestProperty("Range", "bytes=0-${SIGNATURE_PROBE_BYTES - 1}")
+        setRequestProperty("Referer", referer)
+        setRequestProperty("User-Agent", userAgent)
+      }
+      val bytes = connection.inputStream.use { it.readNBytesCompat(SIGNATURE_PROBE_BYTES) }
+      matchesMediaSignature(bytes)
+    } catch (_: Exception) {
+      false
+    } finally {
+      connection?.disconnect()
+    }
+  }
+
+  private fun matchesMediaSignature(bytes: ByteArray): Boolean {
+    if (bytes.size >= 7 && String(bytes, 0, 7, Charsets.US_ASCII) == "#EXTM3U") return true
+    if (bytes.size >= 8 && String(bytes, 4, 4, Charsets.US_ASCII) == "ftyp") return true
+    if (bytes.size >= 4 &&
+      bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() &&
+      bytes[2] == 0xDF.toByte() && bytes[3] == 0xA3.toByte()
+    ) {
+      return true
+    }
+    return false
+  }
+
+  private fun java.io.InputStream.readNBytesCompat(n: Int): ByteArray {
+    val buffer = ByteArray(n)
+    var total = 0
+    while (total < n) {
+      val read = read(buffer, total, n - total)
+      if (read <= 0) break
+      total += read
+    }
+    return if (total == n) buffer else buffer.copyOf(total)
+  }
 
   private fun isDirectMediaUrl(url: String): Boolean =
     DIRECT_MEDIA_EXTENSIONS.any { extension -> url.substringBefore('?').endsWith(extension, ignoreCase = true) }
 
+  /**
+   * Muchos sitios de streaming (tema "Dooplay" de WordPress y similares) esconden la lista de
+   * servidores/mirrors en atributos `data-src` codificados en Base64, y solo cargan el reproductor
+   * real (un iframe oculto) cuando el usuario hace clic en uno. Esto extrae esa lista directo del
+   * DOM sin necesitar el clic.
+   */
+  private fun parseServerOptions(rawEvaluateJsResult: String?): List<ServerOption> {
+    if (rawEvaluateJsResult.isNullOrEmpty()) return emptyList()
+    val unquoted = rawEvaluateJsResult.removeSurrounding("\"")
+    if (unquoted.isEmpty() || unquoted == "null") return emptyList()
+    return unquoted.split(SERVER_LIST_SEPARATOR).mapNotNull(::decodeServerOption)
+  }
+
+  private fun decodeServerOption(base64Value: String): ServerOption? {
+    val decodedBytes = runCatching { Base64.decode(base64Value, Base64.DEFAULT) }.getOrNull() ?: return null
+    val decodedUrl = String(decodedBytes, Charsets.UTF_8)
+    if (!decodedUrl.startsWith("http://", ignoreCase = true) && !decodedUrl.startsWith("https://", ignoreCase = true)) {
+      return null
+    }
+    val host = runCatching { Uri.parse(decodedUrl).host }.getOrNull()
+    return ServerOption(label = host ?: decodedUrl, url = decodedUrl)
+  }
+
+  private sealed interface PageProbeResult {
+    data class DirectMedia(val url: String) : PageProbeResult
+    data class Servers(val servers: List<ServerOption>) : PageProbeResult
+  }
+
   private companion object {
-    const val RESOLVE_TIMEOUT_MS = 10_000L
+    const val PAGE_PROBE_TIMEOUT_MS = 10_000L
+    const val SERVER_TIMEOUT_MS = 10_000L
+    const val SIGNATURE_PROBE_TIMEOUT_MS = 4_000
+    const val SIGNATURE_PROBE_BYTES = 16
+    const val SERVER_LIST_SEPARATOR = "|"
     val DIRECT_MEDIA_EXTENSIONS = listOf(".mp4", ".m3u8", ".mkv", ".webm")
+    val STATIC_ASSET_EXTENSIONS = listOf(
+      ".css", ".js", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+      ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".json", ".map",
+    )
+
+    // Nota: el separador de abajo (|) nunca aparece en Base64, así que no hace falta escapar
+    // nada ni parsear JSON para recuperar la lista.
+    const val EXTRACT_SERVERS_JS = """
+      (function() {
+        var out = [];
+        document.querySelectorAll('[data-src]').forEach(function(el) {
+          var v = el.getAttribute('data-src');
+          if (v) out.push(v);
+        });
+        return out.join('|');
+      })()
+    """
   }
 }

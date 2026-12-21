@@ -2,16 +2,33 @@ package com.romandev.firetvcast.ui.main
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -20,7 +37,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
@@ -29,7 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import com.romandev.firetvcast.R
-import com.romandev.firetvcast.Send
+import com.romandev.firetvcast.Send as SendRoute
 import com.romandev.firetvcast.data.DefaultAdbClient
 import com.romandev.firetvcast.data.DefaultAdbDeviceDiscovery
 import com.romandev.firetvcast.data.DefaultTvHostStore
@@ -60,7 +79,8 @@ fun MainScreen(
     onSearchTvClick = viewModel::discoverTv,
     onTvSelected = viewModel::selectTvHost,
     onTestAdbClick = viewModel::testAdbConnection,
-    onSendContentClick = { onItemClick(Send()) },
+    onSendContentClick = { onItemClick(SendRoute()) },
+    onHistoryClick = { onItemClick(com.romandev.firetvcast.History) },
     modifier = modifier,
   )
 }
@@ -75,6 +95,7 @@ internal fun MainScreen(
   onTvSelected: (String) -> Unit = {},
   onTestAdbClick: () -> Unit = {},
   onSendContentClick: () -> Unit = {},
+  onHistoryClick: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var showHelp by remember { mutableStateOf(false) }
@@ -83,16 +104,27 @@ internal fun MainScreen(
     modifier = modifier,
     topBar = {
       CenterAlignedTopAppBar(
-        title = { Text(stringResource(R.string.app_name)) },
+        title = {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Tv, contentDescription = null)
+            Text(stringResource(R.string.app_name))
+          }
+        },
         actions = {
-          TextButton(onClick = { showHelp = true }) { Text("Ayuda") }
+          IconButton(onClick = onHistoryClick) {
+            Icon(Icons.Filled.History, contentDescription = "Historial")
+          }
+          IconButton(onClick = { showHelp = true }) {
+            Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Ayuda")
+          }
         },
         colors = TopAppBarDefaults.topAppBarColors(
           containerColor = MaterialTheme.colorScheme.primaryContainer,
-          titleContentColor = MaterialTheme.colorScheme.primary
-        )
+          titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+          actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        ),
       )
-    }
+    },
   ) { innerPadding ->
 
     if (showHelp) {
@@ -125,19 +157,51 @@ internal fun MainScreen(
 }
 
 @Composable
+private fun SectionHeader(icon: ImageVector, title: String) {
+  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Surface(
+      shape = MaterialTheme.shapes.small,
+      color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+      Icon(
+        icon,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.padding(6.dp).size(20.dp),
+      )
+    }
+    Text(text = title, style = MaterialTheme.typography.titleMedium)
+  }
+}
+
+@Composable
 private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
-  Card(modifier = Modifier.fillMaxWidth()) {
+  Card(
+    modifier = Modifier.fillMaxWidth(),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+  ) {
     Column(
       modifier = Modifier.padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Text(text = "Enviar contenido", style = MaterialTheme.typography.titleMedium)
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+        Text(
+          text = "Enviar contenido",
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+      }
       Text(
         text = "Manda un video o un enlace a la tele.",
         style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onPrimaryContainer,
       )
       Button(enabled = tvHost != null, onClick = onSendContentClick) {
-        Text(if (tvHost == null) "Selecciona una tele primero" else "Enviar un enlace")
+        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+        Text(
+          text = if (tvHost == null) "  Selecciona una tele primero" else "  Enviar un enlace",
+        )
       }
     }
   }
@@ -155,16 +219,23 @@ private fun TvCard(
       modifier = Modifier.padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Text(text = "Tele", style = MaterialTheme.typography.titleMedium)
+      SectionHeader(Icons.Filled.Tv, "Tele")
       Text(
         text = tvHost?.let { "Seleccionada: $it" } ?: "Ninguna tele seleccionada todavía",
         style = MaterialTheme.typography.bodyMedium,
+        color = if (tvHost != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
       )
       OutlinedButton(
         enabled = discoveryState != DiscoveryState.Searching,
         onClick = onSearchTvClick,
       ) {
-        Text(if (discoveryState == DiscoveryState.Searching) "Buscando en la red..." else "Buscar tele en la red")
+        if (discoveryState == DiscoveryState.Searching) {
+          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+          Text("  Buscando en la red...")
+        } else {
+          Icon(Icons.Filled.Router, contentDescription = null, modifier = Modifier.size(18.dp))
+          Text("  Buscar tele en la red")
+        }
       }
       when (discoveryState) {
         DiscoveryState.Idle, DiscoveryState.Searching -> Unit
@@ -173,11 +244,20 @@ private fun TvCard(
             text = "No se encontró ninguna tele con depuración ADB activada en esta red. " +
               "Revisa que esté activada y que el teléfono esté en la misma Wi-Fi.",
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
           )
         is DiscoveryState.Found ->
           Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             discoveryState.hosts.forEach { host ->
-              TextButton(onClick = { onTvSelected(host) }) { Text("Usar $host") }
+              val isSelected = host == tvHost
+              TextButton(onClick = { onTvSelected(host) }) {
+                if (isSelected) {
+                  Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Text("  $host")
+                } else {
+                  Text("Usar $host")
+                }
+              }
             }
           }
       }
@@ -196,7 +276,7 @@ private fun ConnectionTestCard(
       modifier = Modifier.padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Text(text = "Conexión ADB", style = MaterialTheme.typography.titleMedium)
+      SectionHeader(Icons.Filled.Wifi, "Conexión ADB")
       Button(
         enabled = tvHost != null && adbTestState !is AdbTestState.Testing,
         onClick = onTestAdbClick,
@@ -206,17 +286,23 @@ private fun ConnectionTestCard(
       when (adbTestState) {
         AdbTestState.Idle -> Unit
         AdbTestState.Testing ->
-          Text(
-            text = "Conectando... Si es la primera vez, revisa la pantalla de tu tele: va a " +
-              "pedir autorizar esta conexión. Acéptala y marca \"Permitir siempre\".",
-            style = MaterialTheme.typography.bodyMedium,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(
+              text = "Conectando... Si es la primera vez, revisa la pantalla de tu tele: va a " +
+                "pedir autorizar esta conexión. Acéptala y marca \"Permitir siempre\".",
+              style = MaterialTheme.typography.bodyMedium,
+            )
+          }
         is AdbTestState.Success -> {
-          Text(
-            text = "✓ Tele conectada correctamente",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.primary,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(
+              text = "Tele conectada correctamente",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
           Text(
             text = adbTestState.detail,
             style = MaterialTheme.typography.bodySmall,
@@ -224,11 +310,14 @@ private fun ConnectionTestCard(
           )
         }
         is AdbTestState.Failure -> {
-          Text(
-            text = adbTestState.friendlyMessage,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            Text(
+              text = adbTestState.friendlyMessage,
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
           Text(
             text = adbTestState.detail,
             style = MaterialTheme.typography.bodySmall,
@@ -244,6 +333,7 @@ private fun ConnectionTestCard(
 private fun HelpDialog(onDismiss: () -> Unit) {
   AlertDialog(
     onDismissRequest = onDismiss,
+    icon = { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null) },
     title = { Text("Cómo usar esta app") },
     text = {
       Text(

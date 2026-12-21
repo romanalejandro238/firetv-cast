@@ -1,9 +1,13 @@
 package com.romandev.firetvcast.ui.send
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -44,6 +48,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -53,6 +61,7 @@ import com.romandev.firetvcast.data.DefaultAdbClient
 import com.romandev.firetvcast.data.DefaultMediaProxyController
 import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.DefaultTvHostStore
+import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.WebViewUrlResolver
 import com.romandev.firetvcast.ui.theme.FireTVCastTheme
@@ -78,12 +87,14 @@ fun SendScreen(
 ) {
   val state by viewModel.state.collectAsStateWithLifecycle()
   val remoteControlMessage by viewModel.remoteControlMessage.collectAsStateWithLifecycle()
+  val playbackStatus by viewModel.playbackStatus.collectAsStateWithLifecycle()
   SendScreen(
     initialUrl = initialUrl,
     tvHost = viewModel.tvHost,
     state = state,
     canChooseAnotherServer = viewModel.canChooseAnotherServer,
     remoteControlMessage = remoteControlMessage,
+    playbackStatus = playbackStatus,
     onSendClick = viewModel::send,
     onChooseServer = viewModel::chooseServer,
     onBackToServerList = viewModel::backToServerList,
@@ -91,6 +102,7 @@ fun SendScreen(
     onSkipOpening = viewModel::skipOpening,
     onAdjustVolume = viewModel::adjustVolume,
     onTogglePlayPause = viewModel::togglePlayPause,
+    onSeekToFraction = viewModel::seekToFraction,
     onGoToTvSelection = onGoToTvSelection,
     onBack = onBack,
     modifier = modifier,
@@ -105,6 +117,7 @@ internal fun SendScreen(
   state: SendState = SendState.Idle,
   canChooseAnotherServer: Boolean = false,
   remoteControlMessage: String? = null,
+  playbackStatus: PlaybackStatus? = null,
   onSendClick: (String) -> Unit = {},
   onChooseServer: (ServerOption) -> Unit = {},
   onBackToServerList: () -> Unit = {},
@@ -112,6 +125,7 @@ internal fun SendScreen(
   onSkipOpening: () -> Unit = {},
   onAdjustVolume: (Boolean) -> Unit = {},
   onTogglePlayPause: () -> Unit = {},
+  onSeekToFraction: (Float) -> Unit = {},
   onGoToTvSelection: () -> Unit = {},
   onBack: () -> Unit = {},
   modifier: Modifier = Modifier,
@@ -200,10 +214,12 @@ internal fun SendScreen(
       if (state is SendState.Success) {
         RemoteControls(
           remoteControlMessage = remoteControlMessage,
+          playbackStatus = playbackStatus,
           onSeek = onSeek,
           onSkipOpening = onSkipOpening,
           onAdjustVolume = onAdjustVolume,
           onTogglePlayPause = onTogglePlayPause,
+          onSeekToFraction = onSeekToFraction,
         )
       }
     }
@@ -213,10 +229,12 @@ internal fun SendScreen(
 @Composable
 private fun RemoteControls(
   remoteControlMessage: String?,
+  playbackStatus: PlaybackStatus?,
   onSeek: (Boolean) -> Unit,
   onSkipOpening: () -> Unit,
   onAdjustVolume: (Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
+  onSeekToFraction: (Float) -> Unit,
 ) {
   Card(
     modifier = Modifier.fillMaxWidth(),
@@ -231,6 +249,8 @@ private fun RemoteControls(
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSecondaryContainer,
       )
+
+      ProgressBar(playbackStatus = playbackStatus, onSeekToFraction = onSeekToFraction)
 
       // Transporte: retroceder / play-pausa / adelantar, simétrico, un control de reproducción
       // de verdad — no tres botones sueltos.
@@ -298,6 +318,101 @@ private fun RemoteControls(
       }
     }
   }
+}
+
+@Composable
+private fun ProgressBar(playbackStatus: PlaybackStatus?, onSeekToFraction: (Float) -> Unit) {
+  // Mientras se arrastra, se muestra la posición arrastrada en vez de la que llega del polling
+  // (cada ~1s) — si no, el valor "saltaría" de vuelta a mitad del gesto.
+  var dragFraction by remember { mutableStateOf<Float?>(null) }
+  val durationMs = playbackStatus?.durationMs?.takeIf { it > 0 }
+  val enabled = durationMs != null
+  val liveFraction = if (durationMs != null) {
+    (playbackStatus!!.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+  } else {
+    0f
+  }
+  val bufferedFraction = if (durationMs != null) {
+    (playbackStatus!!.bufferedPositionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+  } else {
+    0f
+  }
+  val shownFraction = dragFraction ?: liveFraction
+  val positionLabel = formatMillis(
+    if (dragFraction != null && durationMs != null) (durationMs * dragFraction!!).toLong() else playbackStatus?.positionMs ?: 0L,
+  )
+
+  // Barra propia (no el Slider de Material3 por defecto, de muy poco contraste): un carril base,
+  // uno de buffer encima (lo ya descargado) y el de progreso, más grueso para verse bien en una
+  // tele/teléfono a distancia, con un segundo "track" para el buffer.
+  val trackColor = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.20f)
+  val bufferedColor = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.55f)
+  val playedColor = MaterialTheme.colorScheme.primary
+
+  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Canvas(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(32.dp)
+        .pointerInput(enabled) {
+          if (!enabled) return@pointerInput
+          detectTapGestures { offset ->
+            onSeekToFraction((offset.x / size.width).coerceIn(0f, 1f))
+          }
+        }
+        .pointerInput(enabled) {
+          if (!enabled) return@pointerInput
+          detectHorizontalDragGestures(
+            onDragEnd = {
+              dragFraction?.let(onSeekToFraction)
+              dragFraction = null
+            },
+            onDragCancel = { dragFraction = null },
+          ) { change, _ ->
+            change.consume()
+            dragFraction = (change.position.x / size.width).coerceIn(0f, 1f)
+          }
+        },
+    ) {
+      val barHeight = 10.dp.toPx()
+      val top = center.y - barHeight / 2
+      val radius = CornerRadius(barHeight / 2)
+      drawRoundRect(color = trackColor, topLeft = Offset(0f, top), size = Size(size.width, barHeight), cornerRadius = radius)
+      if (bufferedFraction > 0f) {
+        drawRoundRect(
+          color = bufferedColor,
+          topLeft = Offset(0f, top),
+          size = Size(size.width * bufferedFraction, barHeight),
+          cornerRadius = radius,
+        )
+      }
+      drawRoundRect(
+        color = playedColor,
+        topLeft = Offset(0f, top),
+        size = Size(size.width * shownFraction, barHeight),
+        cornerRadius = radius,
+      )
+      if (enabled) {
+        drawCircle(color = playedColor, radius = 11.dp.toPx(), center = Offset(size.width * shownFraction, center.y))
+      }
+    }
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+      Text(positionLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+      Text(
+        durationMs?.let(::formatMillis) ?: "--:--",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+      )
+    }
+  }
+}
+
+private fun formatMillis(ms: Long): String {
+  val totalSeconds = (ms / 1000).coerceAtLeast(0)
+  val hours = totalSeconds / 3600
+  val minutes = (totalSeconds % 3600) / 60
+  val seconds = totalSeconds % 60
+  return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds) else "%d:%02d".format(minutes, seconds)
 }
 
 @Composable

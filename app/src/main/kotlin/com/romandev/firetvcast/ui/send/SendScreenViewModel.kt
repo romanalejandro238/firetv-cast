@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaProxyController
+import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.ServerOption
@@ -13,9 +14,12 @@ import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbTimeoutException
 import java.util.concurrent.TimeoutException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class SendScreenViewModel(
@@ -48,6 +52,14 @@ class SendScreenViewModel(
 
   /** Mensaje de error de un control remoto (volumen/avance); null si el último intento salió bien. */
   val remoteControlMessage: StateFlow<String?> = _remoteControlMessage.asStateFlow()
+
+  private var statusPollingJob: Job? = null
+
+  private val _playbackStatus = MutableStateFlow<PlaybackStatus?>(null)
+
+  /** Posición/duración actuales, para la barra de progreso. Se refresca sola mientras hay un
+   * video enviado con éxito (ver [startStatusPolling]); null si todavía no hay nada que mostrar. */
+  val playbackStatus: StateFlow<PlaybackStatus?> = _playbackStatus.asStateFlow()
 
   fun send(url: String) {
     val trimmedUrl = url.trim()
@@ -132,6 +144,33 @@ class SendScreenViewModel(
     }
   }
 
+  /** El usuario soltó la barra de progreso en [fraction] (0f a 1f) de la duración actual. */
+  fun seekToFraction(fraction: Float) {
+    val host = tvHostStore.get() ?: return
+    val durationMs = _playbackStatus.value?.durationMs?.takeIf { it > 0 } ?: return
+    val positionMs = (durationMs * fraction.coerceIn(0f, 1f)).toLong()
+    viewModelScope.launch {
+      adbClient.seekTo(host, positionMs).fold(
+        onSuccess = {
+          _remoteControlMessage.value = null
+          // Refleja el salto ya mismo, sin esperar al siguiente tick del polling.
+          _playbackStatus.value = _playbackStatus.value?.copy(positionMs = positionMs)
+        },
+        onFailure = { _remoteControlMessage.value = friendlyRemoteControlMessage(it) },
+      )
+    }
+  }
+
+  private fun startStatusPolling(host: String) {
+    statusPollingJob?.cancel()
+    statusPollingJob = viewModelScope.launch {
+      while (isActive) {
+        adbClient.getPlaybackStatus(host).onSuccess { status -> _playbackStatus.value = status }
+        delay(STATUS_POLL_INTERVAL_MS)
+      }
+    }
+  }
+
   private fun resolveAndSend(host: String, url: String) {
     viewModelScope.launch {
       _state.value = SendState.Resolving
@@ -179,6 +218,8 @@ class SendScreenViewModel(
       onSuccess = {
         lastInputUrl?.let(historyStore::add)
         _state.value = SendState.Success(mediaUrl)
+        _playbackStatus.value = null
+        startStatusPolling(host)
       },
       onFailure = { _state.value = SendState.Failure(friendlySendMessage(it), it.toString()) },
     )
@@ -213,8 +254,12 @@ class SendScreenViewModel(
     else -> "No se pudo mandar el comando (${throwable::class.simpleName})."
   }
 
-  override fun onCleared() {
+  // Visibilidad ampliada (el default de ViewModel es protected) a propósito: los tests la
+  // necesitan para parar el polling de [startStatusPolling] al terminar — si no, es un bucle que
+  // no se cancela solo y, bajo UnconfinedTestDispatcher, gira sin fin consumiendo CPU real.
+  public override fun onCleared() {
     super.onCleared()
+    statusPollingJob?.cancel()
     // El servicio en primer plano del proxy solo hace falta mientras el usuario está viendo
     // esta pantalla — ver [MediaProxyController.buildProxyUrl].
     mediaProxyController.stop()
@@ -223,6 +268,7 @@ class SendScreenViewModel(
   companion object {
     private const val SEEK_STEP_MS = 10_000L
     private const val SKIP_OPENING_MS = 70_000L
+    private const val STATUS_POLL_INTERVAL_MS = 1_000L
   }
 }
 

@@ -26,7 +26,24 @@ interface AdbClient {
 
   /** Pausa o reanuda la reproducción en curso (solo con nuestro propio reproductor). */
   suspend fun togglePlayPause(host: String, port: Int = 5555): Result<Unit>
+
+  /** Salta a una posición exacta de la reproducción en curso (solo con nuestro reproductor). */
+  suspend fun seekTo(host: String, positionMs: Long, port: Int = 5555): Result<Unit>
+
+  /**
+   * Posición/duración actuales de la reproducción en curso, para la barra de progreso. `null`
+   * si no hay ningún video en nuestro reproductor en ese momento (solo funciona con él).
+   */
+  suspend fun getPlaybackStatus(host: String, port: Int = 5555): Result<PlaybackStatus?>
 }
+
+data class PlaybackStatus(
+  val positionMs: Long,
+  val durationMs: Long,
+  val isPlaying: Boolean,
+  /** Hasta dónde ya se descargó/cacheó, para pintar el carril de buffer en la barra. */
+  val bufferedPositionMs: Long,
+)
 
 /**
  * Cliente ADB por red hacia la tele. La llave RSA se genera y guarda en el almacenamiento
@@ -109,6 +126,35 @@ class DefaultAdbClient(context: Context) : AdbClient {
       }
     }
 
+  override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell(
+            "am broadcast -a $RECEIVER_SEEK_TO_ACTION --el positionMs $positionMs -p $RECEIVER_PACKAGE",
+          )
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+        }
+      }
+    }
+
+  override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell("content query --uri content://$RECEIVER_STATUS_AUTHORITY/status")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+          val match = STATUS_ROW_REGEX.find(response.output) ?: return@runCatching null
+          val (positionMs, durationMs, isPlaying, bufferedPositionMs) = match.destructured
+          PlaybackStatus(positionMs.toLong(), durationMs.toLong(), isPlaying == "1", bufferedPositionMs.toLong())
+        }
+      }
+    }
+
   /**
    * Si nuestro propio reproductor ([RECEIVER_PACKAGE]) está instalado en la tele, lo usa
    * directamente (control total: seek exacto). Si no, cae de vuelta al intent genérico de video,
@@ -133,6 +179,10 @@ class DefaultAdbClient(context: Context) : AdbClient {
     private const val RECEIVER_PACKAGE = "com.romandev.firetvcast.receiver"
     private const val RECEIVER_ACTIVITY = ".PlayerActivity"
     private const val RECEIVER_SEEK_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_RELATIVE"
+    private const val RECEIVER_SEEK_TO_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_TO"
     private const val RECEIVER_PLAY_PAUSE_ACTION = "com.romandev.firetvcast.receiver.action.PLAY_PAUSE"
+    private const val RECEIVER_STATUS_AUTHORITY = "com.romandev.firetvcast.receiver.status"
+    private val STATUS_ROW_REGEX =
+      Regex("""position_ms=(-?\d+),\s*duration_ms=(-?\d+),\s*is_playing=(\d+),\s*buffered_position_ms=(-?\d+)""")
   }
 }

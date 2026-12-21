@@ -22,6 +22,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -62,6 +63,10 @@ class PlayerActivity : Activity() {
           }
         }
         ACTION_PLAY_PAUSE -> exoPlayer.playWhenReady = !exoPlayer.playWhenReady
+        ACTION_SEEK_TO -> {
+          val positionMs = intent.getLongExtra(EXTRA_SEEK_POSITION_MS, -1L)
+          if (positionMs >= 0L) exoPlayer.seekTo(positionMs)
+        }
       }
     }
   }
@@ -112,6 +117,7 @@ class PlayerActivity : Activity() {
     super.onStart()
     val filter = IntentFilter().apply {
       addAction(ACTION_SEEK_RELATIVE)
+      addAction(ACTION_SEEK_TO)
       addAction(ACTION_PLAY_PAUSE)
     }
     ContextCompat.registerReceiver(this, controlReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
@@ -133,6 +139,7 @@ class PlayerActivity : Activity() {
     super.onDestroy()
     player?.release()
     player = null
+    ActivePlayer.player = null
     cache?.release()
     cache = null
   }
@@ -146,10 +153,22 @@ class PlayerActivity : Activity() {
     showPlayer()
     hideStatus()
     player?.release()
+    // Buffer grande a propósito: si se deja pausado un rato, que seguir bajando el video por
+    // delante (dentro del cache) para que un adelantar después no tenga que ir a la red.
+    val loadControl = DefaultLoadControl.Builder()
+      .setBufferDurationsMs(
+        /* minBufferMs = */ 30_000,
+        /* maxBufferMs = */ 300_000,
+        /* bufferForPlaybackMs = */ 2_500,
+        /* bufferForPlaybackAfterRebufferMs = */ 5_000,
+      )
+      .build()
     val exoPlayer = ExoPlayer.Builder(this)
       .setMediaSourceFactory(DefaultMediaSourceFactory(cachedHttpDataSourceFactory()))
+      .setLoadControl(loadControl)
       .build()
     player = exoPlayer
+    ActivePlayer.player = exoPlayer
     playerView?.player = exoPlayer
     val uriString = videoUri.toString()
     currentUriString = uriString
@@ -231,8 +250,10 @@ class PlayerActivity : Activity() {
 
   companion object {
     const val ACTION_SEEK_RELATIVE = "com.romandev.firetvcast.receiver.action.SEEK_RELATIVE"
+    const val ACTION_SEEK_TO = "com.romandev.firetvcast.receiver.action.SEEK_TO"
     const val ACTION_PLAY_PAUSE = "com.romandev.firetvcast.receiver.action.PLAY_PAUSE"
     const val EXTRA_SEEK_AMOUNT_MS = "amountMs"
+    const val EXTRA_SEEK_POSITION_MS = "positionMs"
     private const val MIN_RESUME_POSITION_MS = 5_000L
     private const val CACHE_MAX_BYTES = 500L * 1024 * 1024
   }

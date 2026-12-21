@@ -2,6 +2,7 @@ package com.romandev.firetvcast.ui.send
 
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaProxyController
+import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.SentItem
@@ -11,6 +12,7 @@ import com.romandev.firetvcast.data.UrlResolver
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -22,6 +24,11 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class SendScreenViewModelTest {
 
+  // Todo ViewModel que crea un test, para pararle a cada uno el polling de reproducción
+  // ([SendScreenViewModel.startStatusPolling]) al terminar — si no, es un `while(isActive)` sin
+  // delay real bajo UnconfinedTestDispatcher y el test nunca termina.
+  private val createdViewModels = mutableListOf<SendScreenViewModel>()
+
   @Before
   fun setUp() {
     Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -32,22 +39,36 @@ class SendScreenViewModelTest {
     Dispatchers.resetMain()
   }
 
+  /**
+   * Como [runTest], pero para con [SendScreenViewModel.onCleared] cualquier polling de
+   * reproducción que un test haya arrancado, *dentro* del propio bloque de runTest (no en
+   * @After, que llega demasiado tarde): bajo [UnconfinedTestDispatcher], un `while(isActive)` sin
+   * cancelar se queda girando sin fin cuando runTest intenta agotar el tiempo virtual pendiente.
+   */
+  private fun sendScreenTest(testBody: suspend TestScope.() -> Unit) = runTest {
+    try {
+      testBody()
+    } finally {
+      createdViewModels.forEach { it.onCleared() }
+    }
+  }
+
   @Test
-  fun send_withNoTvSelected_setsNoTvSelected() = runTest {
+  fun send_withNoTvSelected_setsNoTvSelected() = sendScreenTest {
     val viewModel = buildViewModel()
     viewModel.send("https://example.com/video.mp4")
     assertEquals(SendState.NoTvSelected, viewModel.state.value)
   }
 
   @Test
-  fun send_withInvalidUrl_setsInvalidUrl() = runTest {
+  fun send_withInvalidUrl_setsInvalidUrl() = sendScreenTest {
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"))
     viewModel.send("no es un enlace")
     assertEquals(SendState.InvalidUrl, viewModel.state.value)
   }
 
   @Test
-  fun send_delegatesResolutionToUrlResolverAndSendsResolvedUrlToAdbClient() = runTest {
+  fun send_delegatesResolutionToUrlResolverAndSendsResolvedUrlToAdbClient() = sendScreenTest {
     val resolver = FakeUrlResolver()
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
@@ -60,7 +81,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_pageUrl_resolvesViaResolverAndSendsResolvedUrl() = runTest {
+  fun send_pageUrl_resolvesViaResolverAndSendsResolvedUrl() = sendScreenTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Resolved("https://cdn.example.com/real.mp4")),
@@ -71,7 +92,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_resolverFails_reportsFailure() = runTest {
+  fun send_resolverFails_reportsFailure() = sendScreenTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Failed(RuntimeException("no video found"))),
@@ -82,7 +103,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_multipleServersFound_showsFullListToChooseFromTheStart() = runTest {
+  fun send_multipleServersFound_showsFullListToChooseFromTheStart() = sendScreenTest {
     val servers = listOf(
       ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
       ServerOption("voe.sx", "https://voe.sx/e/xyz"),
@@ -100,7 +121,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_singleServerFound_triesItAutomaticallyAndSendsOnSuccess() = runTest {
+  fun send_singleServerFound_triesItAutomaticallyAndSendsOnSuccess() = sendScreenTest {
     val onlyServer = ServerOption("mp4upload.com", "https://mp4upload.com/embed-abc.html")
     val resolver = FakeUrlResolver(
       outcome = ResolveOutcome.Servers(listOf(onlyServer)),
@@ -116,7 +137,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_singleServerFound_reportsFailureWhenItDoesNotWork() = runTest {
+  fun send_singleServerFound_reportsFailureWhenItDoesNotWork() = sendScreenTest {
     val onlyServer = ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc")
     val resolver = FakeUrlResolver(
       outcome = ResolveOutcome.Servers(listOf(onlyServer)),
@@ -132,7 +153,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun chooseServer_succeeds_sendsResolvedUrlToAdbClient() = runTest {
+  fun chooseServer_succeeds_sendsResolvedUrlToAdbClient() = sendScreenTest {
     val servers = listOf(
       ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
       ServerOption("voe.sx", "https://voe.sx/e/xyz"),
@@ -154,7 +175,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun chooseServer_fails_keepsListAndMarksItAsFailed() = runTest {
+  fun chooseServer_fails_keepsListAndMarksItAsFailed() = sendScreenTest {
     val servers = listOf(
       ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
       ServerOption("voe.sx", "https://voe.sx/e/xyz"),
@@ -177,7 +198,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun backToServerList_afterSuccess_marksAttemptedServerAsFailedAndReshowsList() = runTest {
+  fun backToServerList_afterSuccess_marksAttemptedServerAsFailedAndReshowsList() = sendScreenTest {
     val servers = listOf(
       ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
       ServerOption("voe.sx", "https://voe.sx/e/xyz"),
@@ -206,7 +227,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun canChooseAnotherServer_falseUntilServersAreFound() = runTest {
+  fun canChooseAnotherServer_falseUntilServersAreFound() = sendScreenTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Resolved("https://example.com/video.mp4")),
@@ -217,7 +238,7 @@ class SendScreenViewModelTest {
   }
 
   @Test
-  fun send_adbAuthPending_showsFriendlyAuthMessage() = runTest {
+  fun send_adbAuthPending_showsFriendlyAuthMessage() = sendScreenTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       adbClient = FakeAdbClient(Result.failure(dadb.AdbAuthException("denied", null))),
@@ -235,6 +256,7 @@ class SendScreenViewModelTest {
     historyStore: SendHistoryStore = FakeSendHistoryStore(),
     mediaProxyController: MediaProxyController = FakeMediaProxyController(),
   ) = SendScreenViewModel(urlResolver, adbClient, tvHostStore, historyStore, mediaProxyController)
+    .also { createdViewModels += it }
 }
 
 private class FakeMediaProxyController : MediaProxyController {
@@ -282,6 +304,12 @@ private class FakeAdbClient(private val result: Result<Unit>) : AdbClient {
 
   override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
     result
+
+  override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> =
+    result
+
+  override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
+    Result.success(null)
 }
 
 private class FakeTvHostStore(host: String?) : TvHostStore {

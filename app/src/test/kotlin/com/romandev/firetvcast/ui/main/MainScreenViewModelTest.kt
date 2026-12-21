@@ -107,6 +107,10 @@ private class FakeAdbClient(private val result: Result<String>) : AdbClient {
     Result.success(Unit)
   override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
     Result.success(Unit)
+  override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> =
+    Result.success(Unit)
+  override suspend fun getPlaybackStatus(host: String, port: Int): Result<com.romandev.firetvcast.data.PlaybackStatus?> =
+    Result.success(null)
 }
 
 private class FakeAdbDeviceDiscovery(private val hosts: List<String>) : AdbDeviceDiscovery {

@@ -51,7 +51,7 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
     if (isDirectMediaUrl(pageUrl)) return ResolveOutcome.Resolved(pageUrl)
     return try {
       when (val probe = withContext(Dispatchers.Main) { probePage(pageUrl) }) {
-        is PageProbeResult.DirectMedia -> ResolveOutcome.Resolved(probe.url, referer = pageUrl)
+        is PageProbeResult.DirectMedia -> buildResolved(probe.url, pageUrl)
         is PageProbeResult.Servers -> ResolveOutcome.Servers(probe.servers)
         null -> ResolveOutcome.Failed(TimeoutException("Timed out waiting for $PAGE_PROBE_TIMEOUT_MS ms"))
       }
@@ -62,9 +62,20 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
 
   override suspend fun resolveServer(serverUrl: String): ResolveOutcome =
     watchForDirectMedia(serverUrl, SERVER_TIMEOUT_MS).fold(
-      onSuccess = { ResolveOutcome.Resolved(it, referer = serverUrl) },
+      onSuccess = { buildResolved(it, serverUrl) },
       onFailure = { ResolveOutcome.Failed(it) },
     )
+
+  /**
+   * Por defecto se manda directo (sin proxy): solo si el propio CDN bloquea la petición sin el
+   * Referer de [pageUrl] (confirmado probando de verdad, no adivinando) se usa el proxy local —
+   * ver [MediaProxyServer]. Evita el salto extra (teléfono de por medio) cuando no hace falta.
+   */
+  private suspend fun buildResolved(mediaUrl: String, pageUrl: String): ResolveOutcome.Resolved =
+    withContext(Dispatchers.IO) {
+      val worksWithoutReferer = probeContentSignature(mediaUrl, referer = null, userAgent = DEFAULT_USER_AGENT)
+      ResolveOutcome.Resolved(mediaUrl, referer = if (worksWithoutReferer) null else pageUrl)
+    }
 
   private suspend fun watchForDirectMedia(url: String, timeoutMs: Long): Result<String> =
     runCatching {
@@ -179,7 +190,7 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
   /** Pide solo los primeros bytes de [url] (Range) y los compara contra firmas conocidas de
    * HLS (#EXTM3U), MP4 (caja "ftyp") y WebM/Matroska (cabecera EBML). Se manda Referer y
    * User-Agent iguales a los de la página para parecer la misma petición que haría el WebView. */
-  private fun probeContentSignature(url: String, referer: String, userAgent: String): Boolean {
+  private fun probeContentSignature(url: String, referer: String?, userAgent: String): Boolean {
     var connection: HttpURLConnection? = null
     return try {
       connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -187,7 +198,7 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
         connectTimeout = SIGNATURE_PROBE_TIMEOUT_MS
         readTimeout = SIGNATURE_PROBE_TIMEOUT_MS
         setRequestProperty("Range", "bytes=0-${SIGNATURE_PROBE_BYTES - 1}")
-        setRequestProperty("Referer", referer)
+        if (referer != null) setRequestProperty("Referer", referer)
         setRequestProperty("User-Agent", userAgent)
       }
       val bytes = connection.inputStream.use { it.readNBytesCompat(SIGNATURE_PROBE_BYTES) }
@@ -259,6 +270,10 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
     const val SIGNATURE_PROBE_TIMEOUT_MS = 4_000
     const val SIGNATURE_PROBE_BYTES = 16
     const val SERVER_LIST_SEPARATOR = "|"
+    // El WebView ya no está disponible para esta segunda pasada (ver [buildResolved]) — un
+    // user-agent de navegador móvil normal, igual al que ya se manda en el resto del proyecto.
+    const val DEFAULT_USER_AGENT =
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     val DIRECT_MEDIA_EXTENSIONS = listOf(".mp4", ".m3u8", ".mkv", ".webm")
     val STATIC_ASSET_EXTENSIONS = listOf(
       ".css", ".js", ".woff", ".woff2", ".ttf", ".otf", ".eot",

@@ -12,6 +12,20 @@ interface AdbClient {
 
   /** Manda a la tele el intent de reproducir [mediaUrl] (enlace directo a un archivo de video). */
   suspend fun launchVideo(host: String, mediaUrl: String, port: Int = 5555): Result<Unit>
+
+  /**
+   * Adelanta o retrocede [amountMs] (negativo para retroceder) la reproducción en curso. Solo
+   * funciona si el video se está reproduciendo en nuestro propio [PlayerActivity][com.romandev
+   * .firetvcast.receiver.PlayerActivity] (requiere exactitud de seek que un reproductor de
+   * terceros no expone por ADB).
+   */
+  suspend fun seekRelative(host: String, amountMs: Long, port: Int = 5555): Result<Unit>
+
+  /** Sube o baja un paso el volumen del sistema de la tele. */
+  suspend fun adjustVolume(host: String, up: Boolean, port: Int = 5555): Result<Unit>
+
+  /** Pausa o reanuda la reproducción en curso (solo con nuestro propio reproductor). */
+  suspend fun togglePlayPause(host: String, port: Int = 5555): Result<Unit>
 }
 
 /**
@@ -48,12 +62,77 @@ class DefaultAdbClient(context: Context) : AdbClient {
           // Encierra la URL en comillas simples para el shell de la tele; escapa cualquier
           // comilla simple que la propia URL traiga (poco común, pero posible en query strings).
           val shellSafeUrl = mediaUrl.replace("'", "'\\''")
-          val response =
-            dadb.shell("am start -a android.intent.action.VIEW -d '$shellSafeUrl' -t video/*")
+          val response = dadb.shell(buildLaunchCommand(shellSafeUrl))
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
           }
         }
       }
     }
+
+  override suspend fun seekRelative(host: String, amountMs: Long, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell(
+            "am broadcast -a $RECEIVER_SEEK_ACTION --el amountMs $amountMs -p $RECEIVER_PACKAGE",
+          )
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+        }
+      }
+    }
+
+  override suspend fun adjustVolume(host: String, up: Boolean, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val keycode = if (up) "KEYCODE_VOLUME_UP" else "KEYCODE_VOLUME_DOWN"
+          val response = dadb.shell("input keyevent $keycode")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+        }
+      }
+    }
+
+  override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell("am broadcast -a $RECEIVER_PLAY_PAUSE_ACTION -p $RECEIVER_PACKAGE")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+        }
+      }
+    }
+
+  /**
+   * Si nuestro propio reproductor ([RECEIVER_PACKAGE]) está instalado en la tele, lo usa
+   * directamente (control total: seek exacto). Si no, cae de vuelta al intent genérico de video,
+   * dejando que la tele elija el reproductor que tenga (ej. VLC) — forzando antes su cierre si ya
+   * estaba abierto, porque un segundo "am start" a veces solo lo trae al frente sin cargar la URL
+   * nueva (visto en vivo con VLC: se quedaba reproduciendo el video anterior o la pantalla
+   * girando).
+   */
+  private fun buildLaunchCommand(shellSafeUrl: String): String {
+    val ownReceiverArgs = "-a android.intent.action.VIEW -d '$shellSafeUrl' -n $RECEIVER_PACKAGE/$RECEIVER_ACTIVITY"
+    val fallbackArgs = "-a android.intent.action.VIEW -d '$shellSafeUrl' -t video/*"
+    return "if pm list packages $RECEIVER_PACKAGE | grep -q $RECEIVER_PACKAGE; then " +
+      "am start $ownReceiverArgs; " +
+      "else " +
+      "PKG=\$(cmd package resolve-activity --brief $fallbackArgs | tail -n 1 | cut -d/ -f1); " +
+      "am force-stop \"\$PKG\"; " +
+      "am start $fallbackArgs; " +
+      "fi"
+  }
+
+  companion object {
+    private const val RECEIVER_PACKAGE = "com.romandev.firetvcast.receiver"
+    private const val RECEIVER_ACTIVITY = ".PlayerActivity"
+    private const val RECEIVER_SEEK_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_RELATIVE"
+    private const val RECEIVER_PLAY_PAUSE_ACTION = "com.romandev.firetvcast.receiver.action.PLAY_PAUSE"
+  }
 }

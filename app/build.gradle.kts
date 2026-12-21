@@ -57,6 +57,9 @@ dependencies {
   // ADB client (envío de comandos/intents a la tele)
   implementation(libs.dadb)
 
+  // Servidor HTTP local (proxy para sitios que exigen Referer al pedir el video)
+  implementation(libs.nanohttpd)
+
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -65,6 +68,7 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
+  implementation(libs.androidx.compose.material.icons.extended)
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
   // Instrumented tests

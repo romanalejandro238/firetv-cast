@@ -1,6 +1,11 @@
 package com.romandev.firetvcast.ui.send
 
 import com.romandev.firetvcast.data.AdbClient
+import com.romandev.firetvcast.data.MediaProxyController
+import com.romandev.firetvcast.data.ResolveOutcome
+import com.romandev.firetvcast.data.SendHistoryStore
+import com.romandev.firetvcast.data.SentItem
+import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import junit.framework.TestCase.assertEquals
@@ -51,14 +56,14 @@ class SendScreenViewModelTest {
     )
     viewModel.send("https://example.com/video.mp4")
     assertEquals(SendState.Success("https://example.com/video.mp4"), viewModel.state.value)
-    assertEquals(true, resolver.wasCalled)
+    assertEquals(true, resolver.resolveWasCalled)
   }
 
   @Test
   fun send_pageUrl_resolvesViaResolverAndSendsResolvedUrl() = runTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
-      urlResolver = FakeUrlResolver(resolved = Result.success("https://cdn.example.com/real.mp4")),
+      urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Resolved("https://cdn.example.com/real.mp4")),
       adbClient = FakeAdbClient(Result.success(Unit)),
     )
     viewModel.send("https://example.com/watch")
@@ -69,11 +74,146 @@ class SendScreenViewModelTest {
   fun send_resolverFails_reportsFailure() = runTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
-      urlResolver = FakeUrlResolver(resolved = Result.failure(RuntimeException("no video found"))),
+      urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Failed(RuntimeException("no video found"))),
     )
     viewModel.send("https://example.com/watch")
     val state = viewModel.state.value
     check(state is SendState.Failure)
+  }
+
+  @Test
+  fun send_multipleServersFound_showsFullListToChooseFromTheStart() = runTest {
+    val servers = listOf(
+      ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
+      ServerOption("voe.sx", "https://voe.sx/e/xyz"),
+      ServerOption("mp4upload.com", "https://mp4upload.com/embed-abc.html"),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Servers(servers)),
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    val state = viewModel.state.value
+    check(state is SendState.ChooseServer)
+    assertEquals(servers, state.servers)
+    assertEquals(emptySet<String>(), state.failedServerUrls)
+  }
+
+  @Test
+  fun send_singleServerFound_triesItAutomaticallyAndSendsOnSuccess() = runTest {
+    val onlyServer = ServerOption("mp4upload.com", "https://mp4upload.com/embed-abc.html")
+    val resolver = FakeUrlResolver(
+      outcome = ResolveOutcome.Servers(listOf(onlyServer)),
+      serverResolveResults = mapOf(onlyServer.url to ResolveOutcome.Resolved("https://cdn.mp4upload.com/real.mp4")),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+      adbClient = FakeAdbClient(Result.success(Unit)),
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    assertEquals(SendState.Success("https://cdn.mp4upload.com/real.mp4"), viewModel.state.value)
+  }
+
+  @Test
+  fun send_singleServerFound_reportsFailureWhenItDoesNotWork() = runTest {
+    val onlyServer = ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc")
+    val resolver = FakeUrlResolver(
+      outcome = ResolveOutcome.Servers(listOf(onlyServer)),
+      serverResolveResults = mapOf(onlyServer.url to ResolveOutcome.Failed(RuntimeException("bloqueado"))),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    val state = viewModel.state.value
+    check(state is SendState.Failure)
+  }
+
+  @Test
+  fun chooseServer_succeeds_sendsResolvedUrlToAdbClient() = runTest {
+    val servers = listOf(
+      ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
+      ServerOption("voe.sx", "https://voe.sx/e/xyz"),
+    )
+    val resolver = FakeUrlResolver(
+      outcome = ResolveOutcome.Servers(servers),
+      serverResolveResults = mapOf(
+        servers[1].url to ResolveOutcome.Resolved("https://cdn.voe.sx/real.m3u8"),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+      adbClient = FakeAdbClient(Result.success(Unit)),
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    viewModel.chooseServer(servers[1])
+    assertEquals(SendState.Success("https://cdn.voe.sx/real.m3u8"), viewModel.state.value)
+  }
+
+  @Test
+  fun chooseServer_fails_keepsListAndMarksItAsFailed() = runTest {
+    val servers = listOf(
+      ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
+      ServerOption("voe.sx", "https://voe.sx/e/xyz"),
+    )
+    val resolver = FakeUrlResolver(
+      outcome = ResolveOutcome.Servers(servers),
+      serverResolveResults = mapOf(
+        servers[1].url to ResolveOutcome.Failed(RuntimeException("tampoco")),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    viewModel.chooseServer(servers[1])
+    val state = viewModel.state.value
+    check(state is SendState.ChooseServer)
+    assertEquals(setOf(servers[1].url), state.failedServerUrls)
+  }
+
+  @Test
+  fun backToServerList_afterSuccess_marksAttemptedServerAsFailedAndReshowsList() = runTest {
+    val servers = listOf(
+      ServerOption("zilla-networks.com", "https://player.zilla-networks.com/m3u8/abc"),
+      ServerOption("voe.sx", "https://voe.sx/e/xyz"),
+    )
+    val resolver = FakeUrlResolver(
+      outcome = ResolveOutcome.Servers(servers),
+      serverResolveResults = mapOf(
+        servers[0].url to ResolveOutcome.Resolved("https://cdn.zilla.example/real.m3u8"),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+      adbClient = FakeAdbClient(Result.success(Unit)),
+    )
+    viewModel.send("https://animeflv.example/episodio-1")
+    viewModel.chooseServer(servers[0])
+    assertEquals(SendState.Success("https://cdn.zilla.example/real.m3u8"), viewModel.state.value)
+
+    viewModel.backToServerList()
+
+    val state = viewModel.state.value
+    check(state is SendState.ChooseServer)
+    assertEquals(servers, state.servers)
+    assertEquals(setOf(servers[0].url), state.failedServerUrls)
+  }
+
+  @Test
+  fun canChooseAnotherServer_falseUntilServersAreFound() = runTest {
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Resolved("https://example.com/video.mp4")),
+    )
+    assertEquals(false, viewModel.canChooseAnotherServer)
+    viewModel.send("https://example.com/watch")
+    assertEquals(false, viewModel.canChooseAnotherServer)
   }
 
   @Test
@@ -92,17 +232,39 @@ class SendScreenViewModelTest {
     urlResolver: UrlResolver = FakeUrlResolver(),
     adbClient: AdbClient = FakeAdbClient(Result.success(Unit)),
     tvHostStore: TvHostStore = FakeTvHostStore(host = null),
-  ) = SendScreenViewModel(urlResolver, adbClient, tvHostStore)
+    historyStore: SendHistoryStore = FakeSendHistoryStore(),
+    mediaProxyController: MediaProxyController = FakeMediaProxyController(),
+  ) = SendScreenViewModel(urlResolver, adbClient, tvHostStore, historyStore, mediaProxyController)
 }
 
-private class FakeUrlResolver(private val resolved: Result<String>? = null) : UrlResolver {
-  var wasCalled = false
+private class FakeMediaProxyController : MediaProxyController {
+  override fun buildProxyUrl(mediaUrl: String, referer: String): String = "http://127.0.0.1:8933/proxy"
+  override fun stop() = Unit
+}
+
+private class FakeSendHistoryStore : SendHistoryStore {
+  private val items = mutableListOf<SentItem>()
+  override fun getAll(): List<SentItem> = items.toList()
+  override fun add(url: String) {
+    items.add(0, SentItem(url, 0L))
+  }
+  override fun clear() = items.clear()
+}
+
+private class FakeUrlResolver(
+  private val outcome: ResolveOutcome? = null,
+  private val serverResolveResults: Map<String, ResolveOutcome> = emptyMap(),
+) : UrlResolver {
+  var resolveWasCalled = false
     private set
 
-  override suspend fun resolveDirectMediaUrl(pageUrl: String): Result<String> {
-    wasCalled = true
-    return resolved ?: Result.success(pageUrl)
+  override suspend fun resolve(pageUrl: String): ResolveOutcome {
+    resolveWasCalled = true
+    return outcome ?: ResolveOutcome.Resolved(pageUrl)
   }
+
+  override suspend fun resolveServer(serverUrl: String): ResolveOutcome =
+    serverResolveResults[serverUrl] ?: ResolveOutcome.Resolved(serverUrl)
 }
 
 private class FakeAdbClient(private val result: Result<Unit>) : AdbClient {
@@ -110,6 +272,15 @@ private class FakeAdbClient(private val result: Result<Unit>) : AdbClient {
     Result.success("fake")
 
   override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
+    result
+
+  override suspend fun seekRelative(host: String, amountMs: Long, port: Int): Result<Unit> =
+    result
+
+  override suspend fun adjustVolume(host: String, up: Boolean, port: Int): Result<Unit> =
+    result
+
+  override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
     result
 }
 

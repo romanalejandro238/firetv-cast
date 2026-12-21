@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import com.romandev.firetvcast.R
+import com.romandev.firetvcast.Send
 import com.romandev.firetvcast.data.DefaultAdbClient
 import com.romandev.firetvcast.data.DefaultAdbDeviceDiscovery
 import com.romandev.firetvcast.data.DefaultTvHostStore
@@ -59,6 +60,7 @@ fun MainScreen(
     onSearchTvClick = viewModel::discoverTv,
     onTvSelected = viewModel::selectTvHost,
     onTestAdbClick = viewModel::testAdbConnection,
+    onSendContentClick = { onItemClick(Send()) },
     modifier = modifier,
   )
 }
@@ -72,6 +74,7 @@ internal fun MainScreen(
   onSearchTvClick: () -> Unit = {},
   onTvSelected: (String) -> Unit = {},
   onTestAdbClick: () -> Unit = {},
+  onSendContentClick: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var showHelp by remember { mutableStateOf(false) }
@@ -115,6 +118,27 @@ internal fun MainScreen(
         adbTestState = adbTestState,
         onTestAdbClick = onTestAdbClick,
       )
+
+      SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
+    }
+  }
+}
+
+@Composable
+private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
+  Card(modifier = Modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(text = "Enviar contenido", style = MaterialTheme.typography.titleMedium)
+      Text(
+        text = "Manda un video o un enlace a la tele.",
+        style = MaterialTheme.typography.bodyMedium,
+      )
+      Button(enabled = tvHost != null, onClick = onSendContentClick) {
+        Text(if (tvHost == null) "Selecciona una tele primero" else "Enviar un enlace")
+      }
     }
   }
 }

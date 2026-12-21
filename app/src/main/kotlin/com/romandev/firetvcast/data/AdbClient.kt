@@ -9,6 +9,9 @@ import kotlinx.coroutines.withContext
 
 interface AdbClient {
   suspend fun testConnection(host: String, port: Int = 5555): Result<String>
+
+  /** Manda a la tele el intent de reproducir [mediaUrl] (enlace directo a un archivo de video). */
+  suspend fun launchVideo(host: String, mediaUrl: String, port: Int = 5555): Result<Unit>
 }
 
 /**
@@ -34,6 +37,22 @@ class DefaultAdbClient(context: Context) : AdbClient {
         Dadb.create(host, port, keyPair).use { dadb ->
           val response = dadb.shell("echo ok")
           "exitCode=${response.exitCode} output=${response.output.trim()}"
+        }
+      }
+    }
+
+  override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          // Encierra la URL en comillas simples para el shell de la tele; escapa cualquier
+          // comilla simple que la propia URL traiga (poco común, pero posible en query strings).
+          val shellSafeUrl = mediaUrl.replace("'", "'\\''")
+          val response =
+            dadb.shell("am start -a android.intent.action.VIEW -d '$shellSafeUrl' -t video/*")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
         }
       }
     }

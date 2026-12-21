@@ -99,6 +99,8 @@ class MainScreenViewModelTest {
 
 private class FakeAdbClient(private val result: Result<String>) : AdbClient {
   override suspend fun testConnection(host: String, port: Int): Result<String> = result
+  override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
+    Result.success(Unit)
 }
 
 private class FakeAdbDeviceDiscovery(private val hosts: List<String>) : AdbDeviceDiscovery {

@@ -33,4 +33,3 @@ plugins {
 rootProject.name = "Fire TV Cast"
 
 include(":app")
-include(":receiver")

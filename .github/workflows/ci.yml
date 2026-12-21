@@ -30,16 +30,9 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --console=plain
 
-      - name: Upload debug APK (teléfono)
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: Upload debug APK (receptor de la tele)
-        uses: actions/upload-artifact@v4
-        with:
-          name: receiver-debug
-          path: receiver/build/outputs/apk/debug/*.apk
           if-no-files-found: error

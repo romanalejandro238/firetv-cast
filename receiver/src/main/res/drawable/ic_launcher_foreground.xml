@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pantalla de la tele -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,30 L76,30 A4,4 0 0 1 80,34 L80,60 A4,4 0 0 1 76,64 L36,64 A4,4 0 0 1 32,60 L32,34 A4,4 0 0 1 36,30 Z" />
+    <!-- Base -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,64 L64,64 L58,74 L50,74 Z" />
+    <!-- Triángulo de reproducción -->
+    <path
+        android:fillColor="#FF7A59"
+        android:pathData="M50,38 L50,56 L66,47 Z" />
+</vector>

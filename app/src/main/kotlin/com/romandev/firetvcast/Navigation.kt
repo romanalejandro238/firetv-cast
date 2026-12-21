@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.romandev.firetvcast.ui.history.HistoryScreen
 import com.romandev.firetvcast.ui.main.MainScreen
 import com.romandev.firetvcast.ui.send.SendScreen
 
@@ -41,6 +42,12 @@ fun MainNavigation(sharedUrlEvent: SharedUrlEvent? = null) {
             initialUrl = send.url,
             onBack = { backStack.removeLastOrNull() },
             onGoToTvSelection = { backStack.removeLastOrNull() },
+          )
+        }
+        entry<History> {
+          HistoryScreen(
+            onBack = { backStack.removeLastOrNull() },
+            onResend = { url -> backStack.add(Send(url)) },
           )
         }
       },

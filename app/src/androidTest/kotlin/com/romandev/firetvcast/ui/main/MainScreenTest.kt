@@ -14,13 +14,17 @@ class MainScreenTest {
 
   @Before
   fun setup() {
-    composeTestRule.setContent { MainScreen(FAKE_DATA) }
+    composeTestRule.setContent { MainScreen(tvHost = null) }
   }
 
   @Test
-  fun firstItem_exists() {
-    FAKE_DATA.forEach { composeTestRule.onNodeWithText("Hello $it!").assertExists() }
+  fun noTvSelected_showsPlaceholderAndDisablesTest() {
+    composeTestRule.onNodeWithText("Ninguna tele seleccionada todavía").assertExists()
+    composeTestRule.onNodeWithText("Selecciona una tele primero").assertExists()
+  }
+
+  @Test
+  fun searchButton_exists() {
+    composeTestRule.onNodeWithText("Buscar tele en la red").assertExists()
   }
 }
-
-private val FAKE_DATA = listOf("Sample1", "Sample2", "Sample3")

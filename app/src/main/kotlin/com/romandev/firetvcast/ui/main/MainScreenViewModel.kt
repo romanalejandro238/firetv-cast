@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.AdbDeviceDiscovery
+import com.romandev.firetvcast.data.ReceiverInstallOutcome
+import com.romandev.firetvcast.data.ReceiverReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import dadb.AdbAuthException
 import dadb.AdbConnectException
@@ -17,6 +19,7 @@ class MainScreenViewModel(
   private val adbClient: AdbClient,
   private val deviceDiscovery: AdbDeviceDiscovery,
   private val tvHostStore: TvHostStore,
+  private val receiverReleaseResolver: ReceiverReleaseResolver,
 ) : ViewModel() {
 
   private val _tvHost = MutableStateFlow(tvHostStore.get())
@@ -27,6 +30,9 @@ class MainScreenViewModel(
 
   private val _adbTestState = MutableStateFlow<AdbTestState>(AdbTestState.Idle)
   val adbTestState: StateFlow<AdbTestState> = _adbTestState.asStateFlow()
+
+  private val _receiverInstallState = MutableStateFlow<ReceiverInstallState>(ReceiverInstallState.Idle)
+  val receiverInstallState: StateFlow<ReceiverInstallState> = _receiverInstallState.asStateFlow()
 
   fun discoverTv() {
     _discoveryState.value = DiscoveryState.Searching
@@ -58,6 +64,18 @@ class MainScreenViewModel(
     }
   }
 
+  fun installReceiver() {
+    val host = _tvHost.value ?: return
+    _receiverInstallState.value = ReceiverInstallState.Installing
+    viewModelScope.launch {
+      val apkUrl = receiverReleaseResolver.resolveApkUrl()
+      _receiverInstallState.value = adbClient.installReceiver(host, apkUrl).fold(
+        onSuccess = { outcome -> ReceiverInstallState.Done(outcome) },
+        onFailure = { throwable -> ReceiverInstallState.Failure(friendlyMessageFor(throwable), throwable.toString()) },
+      )
+    }
+  }
+
   private fun friendlyMessageFor(throwable: Throwable): String = when (throwable) {
     is AdbAuthException ->
       "La tele pidió autorizar esta conexión. Revisa su pantalla, acepta el diálogo (marca " +
@@ -82,4 +100,11 @@ sealed interface AdbTestState {
   object Testing : AdbTestState
   data class Success(val detail: String) : AdbTestState
   data class Failure(val friendlyMessage: String, val detail: String) : AdbTestState
+}
+
+sealed interface ReceiverInstallState {
+  object Idle : ReceiverInstallState
+  object Installing : ReceiverInstallState
+  data class Done(val outcome: ReceiverInstallOutcome) : ReceiverInstallState
+  data class Failure(val friendlyMessage: String, val detail: String) : ReceiverInstallState
 }

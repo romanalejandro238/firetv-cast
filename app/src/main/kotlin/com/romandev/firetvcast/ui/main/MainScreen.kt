@@ -14,8 +14,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.GetApp
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -58,6 +60,8 @@ import com.romandev.firetvcast.Send as SendRoute
 import com.romandev.firetvcast.data.DefaultAdbClient
 import com.romandev.firetvcast.data.DefaultAdbDeviceDiscovery
 import com.romandev.firetvcast.data.DefaultTvHostStore
+import com.romandev.firetvcast.data.GitHubReceiverReleaseResolver
+import com.romandev.firetvcast.data.ReceiverInstallOutcome
 import com.romandev.firetvcast.ui.theme.FireTVCastTheme
 
 @Composable
@@ -71,6 +75,7 @@ fun MainScreen(
         DefaultAdbClient(context),
         DefaultAdbDeviceDiscovery(context),
         DefaultTvHostStore(context),
+        GitHubReceiverReleaseResolver(),
       )
     }
   },
@@ -78,15 +83,19 @@ fun MainScreen(
   val tvHost by viewModel.tvHost.collectAsStateWithLifecycle()
   val discoveryState by viewModel.discoveryState.collectAsStateWithLifecycle()
   val adbTestState by viewModel.adbTestState.collectAsStateWithLifecycle()
+  val receiverInstallState by viewModel.receiverInstallState.collectAsStateWithLifecycle()
   MainScreen(
     tvHost = tvHost,
     discoveryState = discoveryState,
     adbTestState = adbTestState,
+    receiverInstallState = receiverInstallState,
     onSearchTvClick = viewModel::discoverTv,
     onTvSelected = viewModel::selectTvHost,
     onTestAdbClick = viewModel::testAdbConnection,
     onSendContentClick = { onItemClick(SendRoute()) },
     onHistoryClick = { onItemClick(com.romandev.firetvcast.History) },
+    onBrowserClick = { onItemClick(com.romandev.firetvcast.Browser()) },
+    onInstallReceiverClick = viewModel::installReceiver,
     modifier = modifier,
   )
 }
@@ -103,11 +112,14 @@ internal fun MainScreen(
   tvHost: String?,
   discoveryState: DiscoveryState = DiscoveryState.Idle,
   adbTestState: AdbTestState = AdbTestState.Idle,
+  receiverInstallState: ReceiverInstallState = ReceiverInstallState.Idle,
   onSearchTvClick: () -> Unit = {},
   onTvSelected: (String) -> Unit = {},
   onTestAdbClick: () -> Unit = {},
   onSendContentClick: () -> Unit = {},
   onHistoryClick: () -> Unit = {},
+  onBrowserClick: () -> Unit = {},
+  onInstallReceiverClick: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var showHelp by remember { mutableStateOf(false) }
@@ -177,6 +189,14 @@ internal fun MainScreen(
           )
 
           SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
+
+          ReceiverInstallCard(
+            tvHost = tvHost,
+            receiverInstallState = receiverInstallState,
+            onInstallReceiverClick = onInstallReceiverClick,
+          )
+
+          BrowserEntryCard(onBrowserClick = onBrowserClick)
         }
       }
     }
@@ -289,6 +309,93 @@ private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
  * [MainScreen]. El estado de "qué tele está seleccionada" ya no se repite aquí: vive en
  * [ConnectedTvHeader], así que esta tarjeta solo tiene las acciones.
  */
+@Composable
+private fun ReceiverInstallCard(
+  tvHost: String?,
+  receiverInstallState: ReceiverInstallState,
+  onInstallReceiverClick: () -> Unit,
+) {
+  Card(modifier = Modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      SectionHeader(Icons.Filled.GetApp, "Receptor en la tele")
+      Text(
+        text = "Instala o actualiza nuestra app receptora en la tele por Downloader, por si " +
+          "todavía no está publicada en la Amazon Appstore.",
+        style = MaterialTheme.typography.bodyMedium,
+      )
+      Button(
+        enabled = tvHost != null && receiverInstallState !is ReceiverInstallState.Installing,
+        onClick = onInstallReceiverClick,
+      ) {
+        if (receiverInstallState is ReceiverInstallState.Installing) {
+          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+          Text("  Buscando la versión más reciente...")
+        } else {
+          Icon(Icons.Filled.GetApp, contentDescription = null, modifier = Modifier.size(18.dp))
+          Text(if (tvHost == null) "  Selecciona una tele primero" else "  Instalar/actualizar receptor")
+        }
+      }
+      when (receiverInstallState) {
+        ReceiverInstallState.Idle, ReceiverInstallState.Installing -> Unit
+        is ReceiverInstallState.Done -> {
+          val message = when (receiverInstallState.outcome) {
+            ReceiverInstallOutcome.ALREADY_INSTALLED -> "Ya está instalado en la tele."
+            ReceiverInstallOutcome.OPENED_DOWNLOADER ->
+              "Se abrió Downloader en la tele con el APK cargado — sigue sus pasos ahí para " +
+                "terminar de instalarlo."
+            ReceiverInstallOutcome.OPENED_APPSTORE_FOR_DOWNLOADER ->
+              "Downloader no está instalada en la tele — se abrió su ficha en la Amazon " +
+                "Appstore. Instálala y vuelve a tocar el botón."
+          }
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+          }
+        }
+        is ReceiverInstallState.Failure -> {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            Text(
+              text = receiverInstallState.friendlyMessage,
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
+          Text(
+            text = receiverInstallState.detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun BrowserEntryCard(onBrowserClick: () -> Unit) {
+  Card(modifier = Modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      SectionHeader(Icons.Filled.Language, "Navegador")
+      Text(
+        text = "Navega la web con pestañas, historial, incógnito y adblock — y manda cualquier " +
+          "video que encuentres directo a la tele.",
+        style = MaterialTheme.typography.bodyMedium,
+      )
+      OutlinedButton(onClick = onBrowserClick) {
+        Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+        Text("  Abrir navegador")
+      }
+    }
+  }
+}
+
 @Composable
 private fun TvConnectionCard(
   tvHost: String?,
@@ -421,7 +528,10 @@ private fun HelpDialog(onDismiss: () -> Unit) {
           "volumen) y barra de progreso, calculada aparte porque SmartTube no expone la " +
           "duración del video — si no se puede calcular, la app te avisa y sigues viendo el " +
           "tiempo transcurrido sin barra completa. No se puede arrastrar para saltar a un punto " +
-          "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo."
+          "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo.\n\n" +
+          "8. Si nuestra propia app receptora no está instalada en la tele (y todavía no está en " +
+          "la Amazon Appstore), toca \"Instalar/actualizar receptor\": mismo mecanismo que con " +
+          "SmartTube, se la manda a Downloader en la tele."
       )
     },
     confirmButton = {

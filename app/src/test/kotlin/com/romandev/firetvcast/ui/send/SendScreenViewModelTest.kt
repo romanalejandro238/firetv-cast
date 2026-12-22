@@ -3,7 +3,9 @@ package com.romandev.firetvcast.ui.send
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
+import com.romandev.firetvcast.data.PageTitleResolver
 import com.romandev.firetvcast.data.PlaybackStatus
+import com.romandev.firetvcast.data.ReceiverInstallOutcome
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.SentItem
@@ -417,6 +419,7 @@ class SendScreenViewModelTest {
     mediaProxyController: MediaProxyController = FakeMediaProxyController(),
     smartTubeReleaseResolver: SmartTubeReleaseResolver = FakeSmartTubeReleaseResolver(),
     youtubeDurationResolver: YoutubeDurationResolver = FakeYoutubeDurationResolver(),
+    pageTitleResolver: PageTitleResolver = FakePageTitleResolver(),
   ) = SendScreenViewModel(
     urlResolver,
     adbClient,
@@ -425,7 +428,12 @@ class SendScreenViewModelTest {
     mediaProxyController,
     smartTubeReleaseResolver,
     youtubeDurationResolver,
+    pageTitleResolver,
   ).also { createdViewModels += it }
+}
+
+private class FakePageTitleResolver(private val title: String? = null) : PageTitleResolver {
+  override suspend fun resolve(url: String): String? = title
 }
 
 private class FakeMediaProxyController : MediaProxyController {
@@ -436,8 +444,11 @@ private class FakeMediaProxyController : MediaProxyController {
 private class FakeSendHistoryStore : SendHistoryStore {
   private val items = mutableListOf<SentItem>()
   override fun getAll(): List<SentItem> = items.toList()
-  override fun add(url: String) {
-    items.add(0, SentItem(url, 0L))
+  override fun add(url: String, title: String?) {
+    items.add(0, SentItem(url, title, 0L))
+  }
+  override fun remove(urls: Set<String>) {
+    items.removeAll { it.url in urls }
   }
   override fun clear() = items.clear()
 }
@@ -511,6 +522,9 @@ private class FakeAdbClient(
 
   override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
     smartTubePlaybackPositionResult
+
+  override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
+    Result.success(ReceiverInstallOutcome.ALREADY_INSTALLED)
 }
 
 private class FakeTvHostStore(host: String?) : TvHostStore {

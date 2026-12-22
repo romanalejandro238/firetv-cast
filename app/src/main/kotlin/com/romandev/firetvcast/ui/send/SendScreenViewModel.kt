@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
+import com.romandev.firetvcast.data.PageTitleResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
@@ -34,6 +35,7 @@ class SendScreenViewModel(
   private val mediaProxyController: MediaProxyController,
   private val smartTubeReleaseResolver: SmartTubeReleaseResolver,
   private val youtubeDurationResolver: YoutubeDurationResolver,
+  private val pageTitleResolver: PageTitleResolver,
 ) : ViewModel() {
 
   val tvHost: String? get() = tvHostStore.get()
@@ -106,7 +108,7 @@ class SendScreenViewModel(
         onSuccess = { outcome ->
           _state.value = when (outcome) {
             YoutubeLaunchOutcome.SENT_TO_SMARTTUBE -> {
-              lastInputUrl?.let(historyStore::add)
+              lastInputUrl?.let { recordHistory(it) }
               controllingSmartTube = true
               smartTubeDurationMs = youtubeDurationResolver.resolveDurationMs(url)
               _playbackStatus.value = null
@@ -306,13 +308,24 @@ class SendScreenViewModel(
     }
     adbClient.launchVideo(host, urlToSend).fold(
       onSuccess = {
-        lastInputUrl?.let(historyStore::add)
+        lastInputUrl?.let { recordHistory(it) }
         _state.value = SendState.Success(mediaUrl)
         _playbackStatus.value = null
         startStatusPolling(host)
       },
       onFailure = { _state.value = SendState.Failure(friendlySendMessage(it), it.toString()) },
     )
+  }
+
+  /** Resuelve un título legible para el enlace que el usuario mandó (no la URL técnica ya
+   * resuelta) antes de guardarlo en el historial — no bloquea el éxito del envío en sí, que ya se
+   * reportó arriba; si el título tarda o falla, [PageTitleResolver] ya trae su propio fallback
+   * (nombre de archivo o dominio), nunca lo deja vacío. */
+  private fun recordHistory(url: String) {
+    viewModelScope.launch {
+      val title = pageTitleResolver.resolve(url)
+      historyStore.add(url, title)
+    }
   }
 
   private fun looksLikeHttpUrl(url: String): Boolean =

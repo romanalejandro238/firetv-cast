@@ -4,6 +4,7 @@ import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PlaybackStatus
+import com.romandev.firetvcast.data.ReceiverInstallOutcome
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.SentItem
@@ -511,6 +512,9 @@ private class FakeAdbClient(
 
   override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
     smartTubePlaybackPositionResult
+
+  override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
+    Result.success(ReceiverInstallOutcome.ALREADY_INSTALLED)
 }
 
 private class FakeTvHostStore(host: String?) : TvHostStore {

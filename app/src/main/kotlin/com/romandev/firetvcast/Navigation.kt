@@ -29,9 +29,15 @@ fun MainNavigation(sharedUrlEvent: SharedUrlEvent? = null) {
     if (sharedUrlEvent != null) backStack.add(Send(sharedUrlEvent.url))
   }
 
+  // Protegido contra doble disparo (doble tap en la flecha de regresar, o la flecha y el gesto
+  // del sistema casi al mismo tiempo): sin el chequeo de tamaño, dos llamadas seguidas antes de
+  // que la pantalla salga de composición sacan dos pantallas en vez de una, pudiendo vaciar el
+  // backstack entero y tumbar la navegación.
+  val popBackStack: () -> Unit = { if (backStack.size > 1) backStack.removeLastOrNull() }
+
   NavDisplay(
     backStack = backStack,
-    onBack = { backStack.removeLastOrNull() },
+    onBack = { popBackStack() },
     entryProvider =
       entryProvider {
         entry<Main> {
@@ -40,13 +46,13 @@ fun MainNavigation(sharedUrlEvent: SharedUrlEvent? = null) {
         entry<Send> { send ->
           SendScreen(
             initialUrl = send.url,
-            onBack = { backStack.removeLastOrNull() },
-            onGoToTvSelection = { backStack.removeLastOrNull() },
+            onBack = popBackStack,
+            onGoToTvSelection = popBackStack,
           )
         }
         entry<History> {
           HistoryScreen(
-            onBack = { backStack.removeLastOrNull() },
+            onBack = popBackStack,
             onResend = { url -> backStack.add(Send(url)) },
           )
         }

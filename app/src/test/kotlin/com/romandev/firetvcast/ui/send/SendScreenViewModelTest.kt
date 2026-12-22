@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -355,6 +357,34 @@ class SendScreenViewModelTest {
       PlaybackStatus(positionMs = 15_000L, durationMs = 213_000L, isPlaying = true, bufferedPositionMs = 20_000L),
       viewModel.playbackStatus.value,
     )
+  }
+
+  @Test
+  fun send_youtubeUrl_playbackStatus_extrapolatesPositionWhileRawValueStaysStale() = sendScreenTest {
+    // dumpsys media_session solo actualiza position= en eventos reales (play/pausa/seek), no en
+    // cada consulta nuestra - FakeAdbClient devuelve el mismo valor crudo en cada sondeo a
+    // propósito, para probar que la barra avanza localmente en vez de quedarse congelada (bug
+    // real reportado por Roman en vivo: la duración total se veía bien, pero la barra no se movía).
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 15_000L, bufferedPositionMs = 20_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(15_000L, viewModel.playbackStatus.value?.positionMs)
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+    assertEquals(16_000L, viewModel.playbackStatus.value?.positionMs)
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+    assertEquals(17_000L, viewModel.playbackStatus.value?.positionMs)
   }
 
   @Test

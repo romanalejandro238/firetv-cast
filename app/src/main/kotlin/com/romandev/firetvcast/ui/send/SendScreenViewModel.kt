@@ -122,6 +122,17 @@ class SendScreenViewModel(
         val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
         smartTubeDurationMs = lastYoutubeUrl?.let { youtubeDurationResolver.resolveDurationMs(it) }
         if (_state.value != SendState.Idle) return@launch
+        // Se usa de una vez el positionMs/bufferedPositionMs/isPlaying ya obtenidos arriba (no se
+        // descartan) — si no, playbackStatus se queda en null (su valor inicial) hasta el primer
+        // sondeo de startSmartTubeStatusPolling, que hace su propia consulta nueva: esa ventana se
+        // veía como "la barra vuelve a 0:00" al entrar, sobre todo porque resolveDurationMs (HTTP)
+        // tarda más que una consulta ADB y la alargaba.
+        _playbackStatus.value = PlaybackStatus(
+          smartTubePosition.positionMs,
+          smartTubeDurationMs ?: 0L,
+          smartTubePosition.isPlaying,
+          smartTubePosition.bufferedPositionMs,
+        )
         _state.value = SendState.YoutubeSuccess(
           videoUrl = lastYoutubeUrl.orEmpty(),
           durationAvailable = smartTubeDurationMs != null,

@@ -347,7 +347,10 @@ class SendScreenViewModel(
       "La tele pidió autorizar esta conexión. Revisa su pantalla, acepta el diálogo y vuelve a " +
         "intentar."
     is AdbTimeoutException -> "La tele no respondió a tiempo. Revisa que esté encendida."
-    is AdbConnectException -> "No se pudo conectar con la tele. Revisa que esté en la misma Wi-Fi."
+    is AdbConnectException ->
+      "No se pudo conectar con la tele. Revisa que esté en la misma Wi-Fi. Si antes sí conectaba " +
+        "y no pidió autorizar nada ahora, prueba apagar y volver a encender \"Depuración ADB\" " +
+        "en sus Opciones de desarrollador."
     else -> "No se pudo enviar el video a la tele (${throwable::class.simpleName})."
   }
 

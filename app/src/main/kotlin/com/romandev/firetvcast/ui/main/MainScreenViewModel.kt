@@ -94,7 +94,10 @@ class MainScreenViewModel(
       "La tele no respondió a tiempo. Revisa que esté encendida, en la misma red Wi-Fi, y que " +
         "la depuración ADB siga activada, y vuelve a intentar."
     is AdbConnectException ->
-      "No se pudo conectar con la tele. Revisa que esté encendida y en la misma red Wi-Fi."
+      "No se pudo conectar con la tele. Revisa que esté encendida y en la misma red Wi-Fi. Si " +
+        "antes sí conectaba y no pidió autorizar nada ahora, prueba apagar y volver a encender " +
+        "\"Depuración ADB\" en sus Opciones de desarrollador (puede pasar tras borrar los datos " +
+        "de esta app)."
     else -> "Ocurrió un error inesperado (${throwable::class.simpleName})."
   }
 }

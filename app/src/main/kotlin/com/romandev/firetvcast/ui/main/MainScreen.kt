@@ -578,7 +578,13 @@ private fun HelpDialog(onDismiss: () -> Unit) {
           "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo.\n\n" +
           "8. Si nuestra propia app receptora no está instalada en la tele (y todavía no está en " +
           "la Amazon Appstore), toca \"Instalar/actualizar receptor\": mismo mecanismo que con " +
-          "SmartTube, se la manda a Downloader en la tele."
+          "SmartTube, se la manda a Downloader en la tele.\n\n" +
+          "9. ¿Ya habías emparejado esta tele antes y ahora \"Probar conexión\" falla sin que la " +
+          "tele pida autorizar nada? Puede pasar si se borraron los datos de esta app (o se " +
+          "reinstaló): el teléfono pierde la llave que la tele tenía autorizada y genera una " +
+          "nueva, y a veces la tele no vuelve a pedir permiso para la llave nueva. Prueba apagar " +
+          "y volver a encender \"Depuración ADB\" en Opciones de desarrollador de la tele, y " +
+          "vuelve a intentar \"Probar conexión\"."
       )
     },
     confirmButton = {

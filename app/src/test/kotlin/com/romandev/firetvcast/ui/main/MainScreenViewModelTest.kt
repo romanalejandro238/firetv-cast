@@ -101,6 +101,13 @@ private class FakeAdbClient(private val result: Result<String>) : AdbClient {
   override suspend fun testConnection(host: String, port: Int): Result<String> = result
   override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
     Result.success(Unit)
+  override suspend fun launchYoutubeVideo(
+    host: String,
+    videoUrl: String,
+    smartTubeApkUrl: String,
+    port: Int,
+  ): Result<com.romandev.firetvcast.data.YoutubeLaunchOutcome> =
+    Result.success(com.romandev.firetvcast.data.YoutubeLaunchOutcome.SENT_TO_SMARTTUBE)
   override suspend fun seekRelative(host: String, amountMs: Long, port: Int): Result<Unit> =
     Result.success(Unit)
   override suspend fun adjustVolume(host: String, up: Boolean, port: Int): Result<Unit> =
@@ -111,6 +118,15 @@ private class FakeAdbClient(private val result: Result<String>) : AdbClient {
     Result.success(Unit)
   override suspend fun getPlaybackStatus(host: String, port: Int): Result<com.romandev.firetvcast.data.PlaybackStatus?> =
     Result.success(null)
+  override suspend fun sendMediaKeyEvent(
+    host: String,
+    keycode: com.romandev.firetvcast.data.MediaKeyCode,
+    port: Int,
+  ): Result<Unit> = Result.success(Unit)
+  override suspend fun getSmartTubePlaybackPosition(
+    host: String,
+    port: Int,
+  ): Result<com.romandev.firetvcast.data.SmartTubePlaybackPosition?> = Result.success(null)
 }
 
 private class FakeAdbDeviceDiscovery(private val hosts: List<String>) : AdbDeviceDiscovery {

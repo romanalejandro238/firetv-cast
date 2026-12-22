@@ -517,21 +517,10 @@ private fun TvConnectionCard(
               style = MaterialTheme.typography.bodyMedium,
             )
           }
-        is AdbTestState.Success -> {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Text(
-              text = "Tele conectada correctamente",
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
-          }
-          Text(
-            text = adbTestState.detail,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
+        // Éxito: sin texto aquí a propósito — el encabezado fijo (ConnectedTvHeader) ya muestra
+        // "Conectado" en cuanto adbTestState es Success, así que repetirlo en esta tarjeta era
+        // redundante.
+        is AdbTestState.Success -> Unit
         is AdbTestState.Failure -> {
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)

@@ -8,10 +8,23 @@ import com.romandev.firetvcast.data.AdblockFilter
 import com.romandev.firetvcast.data.BrowserHistoryStore
 import com.romandev.firetvcast.data.BrowserTabsStore
 import com.romandev.firetvcast.data.PersistedTab
+import com.romandev.firetvcast.data.ResolveOutcome
+import com.romandev.firetvcast.data.UrlResolver
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+/** Resultado de volver a correr [UrlResolver] sobre la página activa tras quedarse unos segundos
+ * en ella (ver `BrowserScreen`'s `LaunchedEffect` con `delay`) — para que el botón de enviar
+ * refleje si de verdad se encontró algo, en vez de parecer que cualquier página se puede mandar. */
+sealed interface SendDetectionState {
+  data object Idle : SendDetectionState
+  data object Checking : SendDetectionState
+  data class Found(val outcome: ResolveOutcome) : SendDetectionState
+  data object NotFound : SendDetectionState
+}
 
 /** Una pestaña del navegador. No carga un `WebView` propio — ver [BrowserScreenViewModel]: todas
  * las pestañas comparten un único `WebView` reciclado, que guarda/restaura su estado de
@@ -27,6 +40,7 @@ class BrowserScreenViewModel(
   private val historyStore: BrowserHistoryStore,
   private val tabsStore: BrowserTabsStore,
   private val adblockFilter: AdblockFilter,
+  private val urlResolver: UrlResolver,
 ) : ViewModel() {
 
   // `Bundle` de `WebView.saveState()` por pestaña — vive solo en memoria (se pierde al matar el
@@ -43,6 +57,10 @@ class BrowserScreenViewModel(
   val activeTabId: StateFlow<Long?>
 
   val adblockEnabled: StateFlow<Boolean> get() = adblockFilter.enabled
+
+  private val _sendDetection = MutableStateFlow<SendDetectionState>(SendDetectionState.Idle)
+  val sendDetection: StateFlow<SendDetectionState> = _sendDetection.asStateFlow()
+  private var detectionJob: Job? = null
 
   init {
     val persisted = tabsStore.getAll().map { BrowserTab(id = it.id, url = it.url, title = it.title) }
@@ -70,12 +88,14 @@ class BrowserScreenViewModel(
     _tabs.value = _tabs.value + tab
     _activeTabId.value = tab.id
     persistTabs()
+    resetDetection()
   }
 
   fun newTab(isIncognito: Boolean = false) = openInNewTab(HOME_URL, isIncognito)
 
   fun switchTab(id: Long) {
     _activeTabId.value = id
+    resetDetection()
   }
 
   fun closeTab(id: Long) {
@@ -89,6 +109,17 @@ class BrowserScreenViewModel(
     persistTabs()
   }
 
+  /** La URL de la pestaña cambió — por una navegación completa o porque el sitio actualizó su
+   * propia historia sin recargar (SPA: moverse de la portada de YouTube a un video concreto no
+   * dispara `onPageFinished` otra vez, solo `doUpdateVisitedHistory`). Separado de [onPageVisited]
+   * para que la barra de direcciones y "Enviar esto a la tele" siempre reflejen la URL real, sin
+   * escribir al historial en cada cambio interno de un SPA (sería demasiado ruido). */
+  fun onUrlChanged(tabId: Long, url: String) {
+    updateTab(tabId) { it.copy(url = url) }
+    persistTabs()
+    resetDetection()
+  }
+
   /** La pestaña terminó de cargar una página — actualiza su metadata y, si no es incógnita, la
    * registra en el historial de navegación. [title] puede llegar antes por [onTitleChanged]; se
    * vuelve a mandar aquí porque es el punto donde ya se sabe que la carga terminó de verdad. */
@@ -99,6 +130,28 @@ class BrowserScreenViewModel(
       viewModelScope.launch { historyStore.add(url, tab.title) }
     }
     persistTabs()
+    resetDetection()
+  }
+
+  /** Se llama cuando el usuario lleva unos segundos sin cambiar de página (ver `LaunchedEffect`
+   * con `delay` en `BrowserScreen`) — vuelve a correr la misma detección de contenido que ya usa
+   * `SendScreen` ([UrlResolver.resolve]), para que el botón de enviar refleje si de verdad hay
+   * algo que mandar en vez de parecer que cualquier página sirve. */
+  fun onDwellElapsed(url: String) {
+    if (url.isBlank()) return
+    detectionJob?.cancel()
+    _sendDetection.value = SendDetectionState.Checking
+    detectionJob = viewModelScope.launch {
+      _sendDetection.value = when (val outcome = urlResolver.resolve(url)) {
+        is ResolveOutcome.Resolved, is ResolveOutcome.Servers -> SendDetectionState.Found(outcome)
+        is ResolveOutcome.Failed -> SendDetectionState.NotFound
+      }
+    }
+  }
+
+  private fun resetDetection() {
+    detectionJob?.cancel()
+    _sendDetection.value = SendDetectionState.Idle
   }
 
   fun onTitleChanged(tabId: Long, title: String?) {

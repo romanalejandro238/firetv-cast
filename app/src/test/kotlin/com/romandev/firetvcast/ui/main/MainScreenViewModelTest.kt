@@ -44,6 +44,25 @@ class MainScreenViewModelTest {
   }
 
   @Test
+  fun init_withTvHostAlreadyStored_automaticallyTestsConnection() = runTest {
+    // Roman en vivo: al cerrar y reabrir la app con una tele ya guardada de antes, el encabezado
+    // se quedaba en "seleccionada, sin probar" hasta tocar "Probar conexión" a mano - debe probarse
+    // sola, igual que ya hace selectTvHost al elegir una tele desde la lista.
+    val store = FakeTvHostStore().apply { set("192.168.1.3") }
+    val viewModel = buildViewModel(
+      tvHostStore = store,
+      adbClient = FakeAdbClient(Result.success("exitCode=0 output=ok")),
+    )
+    assertEquals(AdbTestState.Success("exitCode=0 output=ok"), viewModel.adbTestState.value)
+  }
+
+  @Test
+  fun init_withNoTvHostStored_doesNotTestAndStaysIdle() = runTest {
+    val viewModel = buildViewModel()
+    assertEquals(AdbTestState.Idle, viewModel.adbTestState.value)
+  }
+
+  @Test
   fun discoverTv_noneFound_setsEmptyState() = runTest {
     val viewModel = buildViewModel(discovery = FakeAdbDeviceDiscovery(emptyList()))
     viewModel.discoverTv()

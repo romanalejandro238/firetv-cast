@@ -3,9 +3,14 @@ package com.romandev.firetvcast.ui.main
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
@@ -17,7 +22,6 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -25,6 +29,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
@@ -94,6 +100,12 @@ fun MainScreen(
   )
 }
 
+/** Ancho máximo del contenido, centrado: en un teléfono normal no hace nada (la pantalla es más
+ * angosta que esto), pero evita que las tarjetas se estiren de borde a borde en una pantalla
+ * mucho más ancha (una tablet, o una ventana redimensionada) — sin eso, filas y botones se ven
+ * absurdamente largos en vez de simplemente centrados con algo de aire a los lados. */
+private val MAX_CONTENT_WIDTH = 640.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MainScreen(
@@ -143,35 +155,99 @@ internal fun MainScreen(
       HelpDialog(onDismiss = { showHelp = false })
     }
 
-    Column(
-      modifier = Modifier
-        .padding(innerPadding)
-        .padding(16.dp)
-        .fillMaxWidth(),
-      verticalArrangement = Arrangement.spacedBy(16.dp),
+    // Column exterior: no hace scroll, solo apila el encabezado fijo (si hay tele conectada) y el
+    // contenido debajo. Column de scroll: ocupa el espacio restante y hace scroll si el contenido
+    // no cabe (pasó al agregar más tarjetas con el tiempo — sin esto, las de más abajo quedaban
+    // fuera de pantalla sin forma de llegar a ellas). Column interior: ancho tope + centrado, ver
+    // [MAX_CONTENT_WIDTH].
+    Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+      if (tvHost != null) {
+        ConnectedTvHeader(tvHost = tvHost)
+      }
+
+      Column(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Column(
+          modifier = Modifier
+            .widthIn(max = MAX_CONTENT_WIDTH)
+            .fillMaxWidth()
+            .padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+          TvConnectionCard(
+            tvHost = tvHost,
+            discoveryState = discoveryState,
+            adbTestState = adbTestState,
+            onSearchTvClick = onSearchTvClick,
+            onTvSelected = onTvSelected,
+            onTestAdbClick = onTestAdbClick,
+          )
+
+          SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
+
+          ReceiverInstallCard(
+            tvHost = tvHost,
+            receiverInstallState = receiverInstallState,
+            onInstallReceiverClick = onInstallReceiverClick,
+          )
+
+          BrowserEntryCard(onBrowserClick = onBrowserClick)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Encabezado fijo (no se va con el scroll) que solo aparece una vez que hay una tele
+ * seleccionada — con su propio fondo para resaltarlo del resto del contenido, distinto de la
+ * barra superior (que siempre muestra el nombre de la app, conectada o no).
+ */
+@Composable
+private fun ConnectedTvHeader(tvHost: String) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    color = MaterialTheme.colorScheme.secondaryContainer,
+    tonalElevation = 1.dp,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      TvCard(
-        tvHost = tvHost,
-        discoveryState = discoveryState,
-        onSearchTvClick = onSearchTvClick,
-        onTvSelected = onTvSelected,
+      Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary) {
+        Icon(
+          Icons.Filled.Tv,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onPrimary,
+          modifier = Modifier.padding(6.dp).size(16.dp),
+        )
+      }
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = "Conectado",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f),
+        )
+        Text(
+          text = tvHost,
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          maxLines = 1,
+        )
+      }
+      Icon(
+        Icons.Filled.CheckCircle,
+        contentDescription = "Conectado",
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(18.dp),
       )
-
-      ConnectionTestCard(
-        tvHost = tvHost,
-        adbTestState = adbTestState,
-        onTestAdbClick = onTestAdbClick,
-      )
-
-      SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
-
-      ReceiverInstallCard(
-        tvHost = tvHost,
-        receiverInstallState = receiverInstallState,
-        onInstallReceiverClick = onInstallReceiverClick,
-      )
-
-      BrowserEntryCard(onBrowserClick = onBrowserClick)
     }
   }
 }
@@ -217,7 +293,7 @@ private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onPrimaryContainer,
       )
-      Button(enabled = tvHost != null, onClick = onSendContentClick) {
+      Button(enabled = tvHost != null, onClick = onSendContentClick, modifier = Modifier.fillMaxWidth()) {
         Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
         Text(
           text = if (tvHost == null) "  Selecciona una tele primero" else "  Enviar un enlace",
@@ -227,6 +303,12 @@ private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
   }
 }
 
+/**
+ * Antes eran dos tarjetas separadas ("Tele" y "Conexión ADB"); se juntaron porque son un solo
+ * flujo en la práctica (buscar → elegir → probar) y la pantalla ya se estaba llenando — ver
+ * [MainScreen]. El estado de "qué tele está seleccionada" ya no se repite aquí: vive en
+ * [ConnectedTvHeader], así que esta tarjeta solo tiene las acciones.
+ */
 @Composable
 private fun ReceiverInstallCard(
   tvHost: String?,
@@ -315,26 +397,25 @@ private fun BrowserEntryCard(onBrowserClick: () -> Unit) {
 }
 
 @Composable
-private fun TvCard(
+private fun TvConnectionCard(
   tvHost: String?,
   discoveryState: DiscoveryState,
+  adbTestState: AdbTestState,
   onSearchTvClick: () -> Unit,
   onTvSelected: (String) -> Unit,
+  onTestAdbClick: () -> Unit,
 ) {
   Card(modifier = Modifier.fillMaxWidth()) {
     Column(
       modifier = Modifier.padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      SectionHeader(Icons.Filled.Tv, "Tele")
-      Text(
-        text = tvHost?.let { "Seleccionada: $it" } ?: "Ninguna tele seleccionada todavía",
-        style = MaterialTheme.typography.bodyMedium,
-        color = if (tvHost != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-      )
+      SectionHeader(Icons.Filled.Tv, "Tele y conexión ADB")
+
       OutlinedButton(
         enabled = discoveryState != DiscoveryState.Searching,
         onClick = onSearchTvClick,
+        modifier = Modifier.fillMaxWidth(),
       ) {
         if (discoveryState == DiscoveryState.Searching) {
           CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -368,25 +449,13 @@ private fun TvCard(
             }
           }
       }
-    }
-  }
-}
 
-@Composable
-private fun ConnectionTestCard(
-  tvHost: String?,
-  adbTestState: AdbTestState,
-  onTestAdbClick: () -> Unit,
-) {
-  Card(modifier = Modifier.fillMaxWidth()) {
-    Column(
-      modifier = Modifier.padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      SectionHeader(Icons.Filled.Wifi, "Conexión ADB")
+      HorizontalDivider()
+
       Button(
         enabled = tvHost != null && adbTestState !is AdbTestState.Testing,
         onClick = onTestAdbClick,
+        modifier = Modifier.fillMaxWidth(),
       ) {
         Text(if (tvHost == null) "Selecciona una tele primero" else "Probar conexión con $tvHost")
       }
@@ -471,8 +540,30 @@ private fun HelpDialog(onDismiss: () -> Unit) {
   )
 }
 
-@Preview(showBackground = true, showSystemUi = true)
+@Preview(name = "Teléfono angosto", showBackground = true, widthDp = 360, heightDp = 780)
 @Composable
-fun MainScreenPreview() {
+fun MainScreenPreviewNarrowPhone() {
   FireTVCastTheme { MainScreen(tvHost = null) }
+}
+
+@Preview(name = "Teléfono con tele y conexión fallida", showBackground = true, widthDp = 360, heightDp = 780)
+@Composable
+fun MainScreenPreviewPhoneWithError() {
+  FireTVCastTheme {
+    MainScreen(
+      tvHost = "192.168.1.3",
+      adbTestState = AdbTestState.Failure("No se pudo conectar con la tele.", "AdbConnectException"),
+    )
+  }
+}
+
+@Preview(name = "Tablet / pantalla ancha", showBackground = true, widthDp = 840, heightDp = 900)
+@Composable
+fun MainScreenPreviewWideScreen() {
+  FireTVCastTheme {
+    MainScreen(
+      tvHost = "192.168.1.3",
+      discoveryState = DiscoveryState.Found(listOf("192.168.1.3", "192.168.1.9")),
+    )
+  }
 }

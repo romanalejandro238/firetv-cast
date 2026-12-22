@@ -14,6 +14,19 @@ interface AdbClient {
   suspend fun launchVideo(host: String, mediaUrl: String, port: Int = 5555): Result<Unit>
 
   /**
+   * Manda [videoUrl] (un enlace de YouTube) a SmartTube si está instalada en la tele. Si no, abre
+   * Downloader con [smartTubeApkUrl] cargada (mejor esfuerzo: no hay forma confirmada de que
+   * Downloader autorrellene la URL recibida por intent) para que Roman instale SmartTube desde
+   * ahí. Si ni Downloader está instalada, abre su ficha en la Amazon Appstore.
+   */
+  suspend fun launchYoutubeVideo(
+    host: String,
+    videoUrl: String,
+    smartTubeApkUrl: String,
+    port: Int = 5555,
+  ): Result<YoutubeLaunchOutcome>
+
+  /**
    * Adelanta o retrocede [amountMs] (negativo para retroceder) la reproducción en curso. Solo
    * funciona si el video se está reproduciendo en nuestro propio [PlayerActivity][com.romandev
    * .firetvcast.receiver.PlayerActivity] (requiere exactitud de seek que un reproductor de
@@ -35,7 +48,38 @@ interface AdbClient {
    * si no hay ningún video en nuestro reproductor en ese momento (solo funciona con él).
    */
   suspend fun getPlaybackStatus(host: String, port: Int = 5555): Result<PlaybackStatus?>
+
+  /**
+   * Manda una tecla de medios estándar de Android (confirmado en vivo contra una tele real:
+   * SmartTube sí responde a estas, porque publica su propia `MediaSession` — a diferencia de
+   * [togglePlayPause]/[seekRelative], que solo entienden el broadcast propio de nuestro
+   * reproductor). No hay forma de pedir por esta vía un salto a una posición exacta (solo
+   * play/pausa y avance/retroceso de tamaño fijo), así que [seekTo] no tiene equivalente para
+   * SmartTube.
+   */
+  suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int = 5555): Result<Unit>
+
+  /**
+   * Posición/buffer actuales que SmartTube publica en su `MediaSession`, leídos de
+   * `dumpsys media_session` (confirmado en vivo contra una tele real). `null` si SmartTube no
+   * tiene ahora mismo una sesión activa ahí (se cerró, no hay nada reproduciéndose) — no es un
+   * error, solo nada que mostrar todavía. No trae la duración total del video: eso se calcula
+   * aparte, antes de mandarlo — ver [YoutubeDurationResolver].
+   */
+  suspend fun getSmartTubePlaybackPosition(host: String, port: Int = 5555): Result<SmartTubePlaybackPosition?>
 }
+
+data class SmartTubePlaybackPosition(val positionMs: Long, val bufferedPositionMs: Long, val isPlaying: Boolean)
+
+enum class MediaKeyCode(internal val androidKeycodeName: String) {
+  PLAY_PAUSE("KEYCODE_MEDIA_PLAY_PAUSE"),
+  FAST_FORWARD("KEYCODE_MEDIA_FAST_FORWARD"),
+  REWIND("KEYCODE_MEDIA_REWIND"),
+}
+
+/** Resultado de [AdbClient.launchYoutubeVideo]: a qué paso llegó la cadena SmartTube → Downloader
+ * → Amazon Appstore. */
+enum class YoutubeLaunchOutcome { SENT_TO_SMARTTUBE, OPENED_DOWNLOADER, OPENED_APPSTORE_FOR_DOWNLOADER }
 
 data class PlaybackStatus(
   val positionMs: Long,
@@ -83,6 +127,26 @@ class DefaultAdbClient(context: Context) : AdbClient {
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
           }
+        }
+      }
+    }
+
+  override suspend fun launchYoutubeVideo(
+    host: String,
+    videoUrl: String,
+    smartTubeApkUrl: String,
+    port: Int,
+  ): Result<YoutubeLaunchOutcome> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val shellSafeVideoUrl = videoUrl.replace("'", "'\\''")
+          val shellSafeApkUrl = smartTubeApkUrl.replace("'", "'\\''")
+          val response = dadb.shell(buildYoutubeLaunchCommand(shellSafeVideoUrl, shellSafeApkUrl))
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+          parseYoutubeLaunchOutcome(response.output)
         }
       }
     }
@@ -155,6 +219,41 @@ class DefaultAdbClient(context: Context) : AdbClient {
       }
     }
 
+  override suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell("input keyevent ${keycode.androidKeycodeName}")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+        }
+      }
+    }
+
+  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell("dumpsys media_session")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+          parseSmartTubePlaybackPosition(response.output)
+        }
+      }
+    }
+
+  private fun parseSmartTubePlaybackPosition(dumpsysOutput: String): SmartTubePlaybackPosition? {
+    val match = SMARTTUBE_SESSION_REGEX.find(dumpsysOutput) ?: return null
+    val (state, position, buffered) = match.destructured
+    return SmartTubePlaybackPosition(
+      positionMs = position.toLong(),
+      bufferedPositionMs = buffered.toLong(),
+      isPlaying = state.toInt() == PLAYBACK_STATE_PLAYING,
+    )
+  }
+
   /**
    * Si nuestro propio reproductor ([RECEIVER_PACKAGE]) está instalado en la tele, lo usa
    * directamente (control total: seek exacto). Si no, cae de vuelta al intent genérico de video,
@@ -175,6 +274,35 @@ class DefaultAdbClient(context: Context) : AdbClient {
       "fi"
   }
 
+  /**
+   * Prueba en orden: SmartTube instalada → le manda el video; si no, Downloader instalada → lo
+   * abre con la URL del APK de SmartTube; si tampoco, abre la ficha de Downloader en la Amazon
+   * Appstore. Cada rama termina en un `echo` marcador para que [parseYoutubeLaunchOutcome] sepa
+   * a cuál llegó sin una segunda ida y vuelta a la tele.
+   */
+  private fun buildYoutubeLaunchCommand(shellSafeVideoUrl: String, shellSafeApkUrl: String): String {
+    val sendToSmartTubeArgs = "-a android.intent.action.VIEW -d '$shellSafeVideoUrl' -p $SMARTTUBE_PACKAGE"
+    // Downloader no tiene un intent-filter VIEW para https genérico (confirmado probando en vivo:
+    // "am start" con la URL cruda devuelve "unable to resolve Intent" aunque reporte exitCode 0,
+    // así que no abría nada ni avisaba del error) — usa su propio esquema `downloader://` con la
+    // URL real pegada después, documentado por el propio proyecto para "compartir" una descarga.
+    val openDownloaderArgs = "-a android.intent.action.VIEW -d 'downloader://$shellSafeApkUrl' -p $DOWNLOADER_PACKAGE"
+    val openAppstoreArgs = "-a android.intent.action.VIEW -d '$DOWNLOADER_APPSTORE_URL'"
+    return "if pm list packages $SMARTTUBE_PACKAGE | grep -q $SMARTTUBE_PACKAGE; then " +
+      "am start $sendToSmartTubeArgs && echo RESULT:SENT; " +
+      "elif pm list packages $DOWNLOADER_PACKAGE | grep -q $DOWNLOADER_PACKAGE; then " +
+      "am start $openDownloaderArgs && echo RESULT:DOWNLOADER; " +
+      "else " +
+      "am start $openAppstoreArgs && echo RESULT:APPSTORE; " +
+      "fi"
+  }
+
+  private fun parseYoutubeLaunchOutcome(output: String): YoutubeLaunchOutcome = when {
+    output.contains("RESULT:SENT") -> YoutubeLaunchOutcome.SENT_TO_SMARTTUBE
+    output.contains("RESULT:DOWNLOADER") -> YoutubeLaunchOutcome.OPENED_DOWNLOADER
+    else -> YoutubeLaunchOutcome.OPENED_APPSTORE_FOR_DOWNLOADER
+  }
+
   companion object {
     private const val RECEIVER_PACKAGE = "com.romandev.firetvcast.receiver"
     private const val RECEIVER_ACTIVITY = ".PlayerActivity"
@@ -182,7 +310,22 @@ class DefaultAdbClient(context: Context) : AdbClient {
     private const val RECEIVER_SEEK_TO_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_TO"
     private const val RECEIVER_PLAY_PAUSE_ACTION = "com.romandev.firetvcast.receiver.action.PLAY_PAUSE"
     private const val RECEIVER_STATUS_AUTHORITY = "com.romandev.firetvcast.receiver.status"
+    // Confirmado en vivo contra una tele real (2026-12-21): el release "stable" actual del
+    // proyecto (el mismo que descarga `SmartTubeReleaseResolver`) instala con este id, no con
+    // "com.liskovsoft.smarttubetv" (nombre viejo de versiones más antiguas).
+    private const val SMARTTUBE_PACKAGE = "org.smarttube.stable"
+    private const val DOWNLOADER_PACKAGE = "com.esaba.downloader"
+    private const val DOWNLOADER_APPSTORE_URL = "http://www.amazon.com/gp/mas/dl/android?p=$DOWNLOADER_PACKAGE"
     private val STATUS_ROW_REGEX =
       Regex("""position_ms=(-?\d+),\s*duration_ms=(-?\d+),\s*is_playing=(\d+),\s*buffered_position_ms=(-?\d+)""")
+    // PlaybackStateCompat.STATE_PLAYING.
+    private const val PLAYBACK_STATE_PLAYING = 3
+    // Busca el bloque de sesión de SmartTube en "dumpsys media_session" y lee su PlaybackState
+    // inmediatamente después (formato confirmado en vivo contra una tele real: "position=" y
+    // "buffered position=" vienen en esa misma línea, no antes).
+    private val SMARTTUBE_SESSION_REGEX = Regex(
+      "${Regex.escape(SMARTTUBE_PACKAGE)} ${Regex.escape(SMARTTUBE_PACKAGE)}/${Regex.escape(SMARTTUBE_PACKAGE)}" +
+        """[\s\S]*?state=PlaybackState \{state=(\d+), position=(-?\d+), buffered position=(-?\d+)""",
+    )
   }
 }

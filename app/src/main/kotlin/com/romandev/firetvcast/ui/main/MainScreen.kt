@@ -343,7 +343,16 @@ private fun HelpDialog(onDismiss: () -> Unit) {
           "3. Conecta el teléfono a la misma red Wi-Fi que la tele.\n\n" +
           "4. En esta app, toca \"Buscar tele en la red\" y elige tu tele de la lista.\n\n" +
           "5. La primera vez, la tele pedirá autorizar la conexión en su pantalla — acepta y " +
-          "marca \"Permitir siempre\"."
+          "marca \"Permitir siempre\".\n\n" +
+          "6. Si mandas un enlace de YouTube, la app busca SmartTube en tu tele y le manda el " +
+          "video directo. Si no está instalada, consulta sola la liga de descarga más reciente " +
+          "del proyecto y se la manda a Downloader en la tele, que la baja e instala sola (o " +
+          "abre la ficha de Downloader en la Amazon Appstore si tampoco esa está instalada).\n\n" +
+          "7. Con SmartTube también tienes control remoto (play/pausa, avanzar/retroceder, " +
+          "volumen) y barra de progreso, calculada aparte porque SmartTube no expone la " +
+          "duración del video — si no se puede calcular, la app te avisa y sigues viendo el " +
+          "tiempo transcurrido sin barra completa. No se puede arrastrar para saltar a un punto " +
+          "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo."
       )
     },
     confirmButton = {

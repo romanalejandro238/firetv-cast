@@ -28,6 +28,12 @@ sealed interface ResolveOutcome {
    * video por el proxy local (ver [MediaProxyServer]) para que el CDN lo acepte. */
   data class Resolved(val mediaUrl: String, val referer: String? = null) : ResolveOutcome
   data class Servers(val servers: List<ServerOption>) : ResolveOutcome
+  /** La página es un enlace de YouTube ([url], la del video): nunca se corre [UrlResolver] sobre
+   * ella (no expone un archivo directo sniffeable, y aunque lo hiciera, el envío real va por
+   * [com.romandev.firetvcast.data.AdbClient.launchYoutubeVideo], no por esta clase) — solo marca
+   * que sí hay algo que mandar, para quien solo necesita saber eso (ej. el botón de enviar del
+   * navegador) sin reimplementar la detección de host ([isYoutubeUrl]) por su cuenta. */
+  data class Youtube(val url: String) : ResolveOutcome
   data class Failed(val error: Throwable) : ResolveOutcome
 }
 

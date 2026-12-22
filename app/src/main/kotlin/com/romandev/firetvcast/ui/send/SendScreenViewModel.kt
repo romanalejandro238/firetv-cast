@@ -15,6 +15,7 @@ import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
+import com.romandev.firetvcast.data.isYoutubeUrl
 import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbTimeoutException
@@ -123,13 +124,6 @@ class SendScreenViewModel(
         onFailure = { _state.value = SendState.Failure(friendlySendMessage(it), it.toString()) },
       )
     }
-  }
-
-  private fun isYoutubeUrl(url: String): Boolean {
-    // java.net.URI en vez de android.net.Uri: esta clase corre en tests unitarios de JVM pura
-    // (sin Robolectric), donde android.net.Uri no está disponible.
-    val host = runCatching { java.net.URI(url).host }.getOrNull()?.lowercase()
-    return host in YOUTUBE_HOSTS
   }
 
   /** El usuario eligió un servidor de la lista. */
@@ -274,6 +268,10 @@ class SendScreenViewModel(
         }
         is ResolveOutcome.Failed ->
           _state.value = SendState.Failure(friendlyResolveMessage(outcome.error), outcome.error.toString())
+        // No debería pasar: resolveAndSend solo se llama tras ya descartar isYoutubeUrl(url) en
+        // sendLink — UrlResolver.resolve nunca construye este caso por su cuenta (solo lo arma
+        // BrowserScreenViewModel, sin pasar por acá).
+        is ResolveOutcome.Youtube -> Unit
       }
     }
   }
@@ -290,6 +288,7 @@ class SendScreenViewModel(
         is ResolveOutcome.Failed ->
           _state.value = SendState.Failure(friendlyResolveMessage(outcome.error), outcome.error.toString())
         is ResolveOutcome.Servers -> Unit // no debería pasar: resolveServer no devuelve más servidores
+        is ResolveOutcome.Youtube -> Unit // no debería pasar: ver resolveAndSend
       }
     } else {
       _state.value = SendState.ChooseServer(servers, failedServerUrls = emptySet())
@@ -373,8 +372,6 @@ class SendScreenViewModel(
     private const val SEEK_STEP_MS = 10_000L
     private const val SKIP_OPENING_MS = 70_000L
     private const val STATUS_POLL_INTERVAL_MS = 1_000L
-    private val YOUTUBE_HOSTS =
-      setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
   }
 }
 

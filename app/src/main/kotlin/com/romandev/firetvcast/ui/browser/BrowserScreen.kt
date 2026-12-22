@@ -6,6 +6,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -155,6 +156,11 @@ internal fun BrowserScreen(
   var showMenu by remember { mutableStateOf(false) }
   val webViewRef = remember { mutableStateOf<WebView?>(null) }
   val focusManager = LocalFocusManager.current
+
+  // El gesto/botón de volver del sistema debe navegar dentro del historial de la página primero
+  // (como cualquier navegador) y solo salir de esta pantalla cuando ya no hay a dónde retroceder
+  // dentro del WebView — sin esto, Android lo trataba como "salir de la vista" siempre.
+  BackHandler(enabled = canGoBack) { webViewRef.value?.goBack() }
 
   // Espera a que el usuario se quede unos segundos en la misma página (sin cambiar de pestaña ni
   // de URL) antes de volver a correr la detección — evita relanzarla en cada letra tecleada o en

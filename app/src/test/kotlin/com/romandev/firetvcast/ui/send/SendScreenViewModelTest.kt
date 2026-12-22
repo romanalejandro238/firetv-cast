@@ -533,6 +533,9 @@ private class FakeTvHostStore(host: String?) : TvHostStore {
   override fun set(host: String) {
     storedHost = host
   }
+  override fun clear() {
+    storedHost = null
+  }
 }
 
 private class FakeSmartTubeReleaseResolver(

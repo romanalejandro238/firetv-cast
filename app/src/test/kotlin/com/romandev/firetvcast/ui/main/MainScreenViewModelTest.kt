@@ -67,6 +67,27 @@ class MainScreenViewModelTest {
   }
 
   @Test
+  fun selectTvHost_automaticallyTestsConnection() = runTest {
+    val viewModel = buildViewModel(adbClient = FakeAdbClient(Result.success("exitCode=0 output=ok")))
+    viewModel.selectTvHost("192.168.1.3")
+    assertEquals(AdbTestState.Success("exitCode=0 output=ok"), viewModel.adbTestState.value)
+  }
+
+  @Test
+  fun disconnectTv_clearsTvHostAndState() = runTest {
+    val store = FakeTvHostStore()
+    val viewModel = buildViewModel(
+      adbClient = FakeAdbClient(Result.success("exitCode=0 output=ok")),
+      tvHostStore = store,
+    )
+    viewModel.selectTvHost("192.168.1.3")
+    viewModel.disconnectTv()
+    assertNull(viewModel.tvHost.value)
+    assertNull(store.get())
+    assertEquals(AdbTestState.Idle, viewModel.adbTestState.value)
+  }
+
+  @Test
   fun testAdbConnection_withNoTvSelected_staysIdle() = runTest {
     val viewModel = buildViewModel()
     viewModel.testAdbConnection()
@@ -184,5 +205,8 @@ private class FakeTvHostStore : TvHostStore {
   override fun get(): String? = host
   override fun set(host: String) {
     this.host = host
+  }
+  override fun clear() {
+    host = null
   }
 }

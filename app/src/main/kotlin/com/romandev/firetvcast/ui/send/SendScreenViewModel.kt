@@ -242,14 +242,37 @@ class SendScreenViewModel(
   /** Igual que [startStatusPolling] pero para SmartTube: combina la posición/buffer en vivo (ver
    * [AdbClient.getSmartTubePlaybackPosition]) con [smartTubeDurationMs], calculada aparte una
    * sola vez. Si falla una lectura puntual, simplemente no actualiza nada en ese tick (no hay
-   * `onFailure`) — es sondeo de fondo, no debe tirar ningún error visible por una falla pasajera. */
+   * `onFailure`) — es sondeo de fondo, no debe tirar ningún error visible por una falla pasajera.
+   *
+   * `position=` de `dumpsys media_session` es una foto de la última actualización que SmartTube
+   * empujó a su `MediaSession` (play/pausa/seek/buffering) — no un valor que SmartTube refresque
+   * en cada consulta nuestra. Leerlo tal cual deja la barra congelada entre esos eventos aunque el
+   * video sí siga avanzando (confirmado en vivo por Roman: el tiempo total se ve bien, pero la
+   * barra no se mueve). Se extrapola localmente: mientras el valor crudo no cambie y esté
+   * reproduciendo, se suma el intervalo de sondeo ya transcurrido; en cuanto el valor crudo sí
+   * cambia (seek, seguir reproduciendo tras pausa), se vuelve a sincronizar con él — mismo patrón
+   * que usa `PlaybackStateCompat.getPosition()` en Android con `position`/`lastPositionUpdateTime`,
+   * solo que aquí no se expone ese segundo dato por `dumpsys`, así que se aproxima con nuestro
+   * propio intervalo de sondeo en su lugar. */
   private fun startSmartTubeStatusPolling(host: String) {
     smartTubeStatusPollingJob?.cancel()
     smartTubeStatusPollingJob = viewModelScope.launch {
+      var lastRawPositionMs: Long? = null
+      var elapsedSinceRawMs = 0L
       while (isActive) {
         adbClient.getSmartTubePlaybackPosition(host).onSuccess { position ->
           _playbackStatus.value = position?.let {
-            PlaybackStatus(it.positionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
+            if (it.positionMs != lastRawPositionMs) {
+              lastRawPositionMs = it.positionMs
+              elapsedSinceRawMs = 0L
+            } else if (it.isPlaying) {
+              elapsedSinceRawMs += STATUS_POLL_INTERVAL_MS
+            }
+            val extrapolatedPositionMs = it.positionMs + elapsedSinceRawMs
+            val cappedPositionMs = smartTubeDurationMs
+              ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
+              ?: extrapolatedPositionMs
+            PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
           }
         }
         delay(STATUS_POLL_INTERVAL_MS)

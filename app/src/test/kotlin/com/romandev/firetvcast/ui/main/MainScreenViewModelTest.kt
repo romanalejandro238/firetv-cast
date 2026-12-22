@@ -2,6 +2,8 @@ package com.romandev.firetvcast.ui.main
 
 import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.AdbDeviceDiscovery
+import com.romandev.firetvcast.data.ReceiverInstallOutcome
+import com.romandev.firetvcast.data.ReceiverReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import junit.framework.TestCase.assertEquals
 import junit.framework.TestCase.assertNull
@@ -90,14 +92,56 @@ class MainScreenViewModelTest {
     assertEquals(true, state.friendlyMessage.contains("autorizar"))
   }
 
+  @Test
+  fun installReceiver_withNoTvSelected_staysIdle() = runTest {
+    val viewModel = buildViewModel()
+    viewModel.installReceiver()
+    assertEquals(ReceiverInstallState.Idle, viewModel.receiverInstallState.value)
+  }
+
+  @Test
+  fun installReceiver_withTvSelected_reportsOutcome() = runTest {
+    val viewModel = buildViewModel(
+      adbClient = FakeAdbClient(
+        Result.success("fake"),
+        installReceiverResult = Result.success(ReceiverInstallOutcome.OPENED_DOWNLOADER),
+      ),
+    )
+    viewModel.selectTvHost("192.168.1.3")
+    viewModel.installReceiver()
+    assertEquals(ReceiverInstallState.Done(ReceiverInstallOutcome.OPENED_DOWNLOADER), viewModel.receiverInstallState.value)
+  }
+
+  @Test
+  fun installReceiver_whenAdbClientFails_reportsFailure() = runTest {
+    val viewModel = buildViewModel(
+      adbClient = FakeAdbClient(
+        Result.success("fake"),
+        installReceiverResult = Result.failure(dadb.AdbConnectException("down", null)),
+      ),
+    )
+    viewModel.selectTvHost("192.168.1.3")
+    viewModel.installReceiver()
+    assertEquals(true, viewModel.receiverInstallState.value is ReceiverInstallState.Failure)
+  }
+
   private fun buildViewModel(
     adbClient: AdbClient = FakeAdbClient(Result.success("fake")),
     discovery: AdbDeviceDiscovery = FakeAdbDeviceDiscovery(emptyList()),
     tvHostStore: TvHostStore = FakeTvHostStore(),
-  ) = MainScreenViewModel(adbClient, discovery, tvHostStore)
+    receiverReleaseResolver: ReceiverReleaseResolver = FakeReceiverReleaseResolver(),
+  ) = MainScreenViewModel(adbClient, discovery, tvHostStore, receiverReleaseResolver)
 }
 
-private class FakeAdbClient(private val result: Result<String>) : AdbClient {
+private class FakeReceiverReleaseResolver(private val apkUrl: String = "https://example.com/receiver.apk") :
+  ReceiverReleaseResolver {
+  override suspend fun resolveApkUrl(): String = apkUrl
+}
+
+private class FakeAdbClient(
+  private val result: Result<String>,
+  private val installReceiverResult: Result<ReceiverInstallOutcome> = Result.success(ReceiverInstallOutcome.ALREADY_INSTALLED),
+) : AdbClient {
   override suspend fun testConnection(host: String, port: Int): Result<String> = result
   override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
     Result.success(Unit)
@@ -127,6 +171,8 @@ private class FakeAdbClient(private val result: Result<String>) : AdbClient {
     host: String,
     port: Int,
   ): Result<com.romandev.firetvcast.data.SmartTubePlaybackPosition?> = Result.success(null)
+  override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
+    installReceiverResult
 }
 
 private class FakeAdbDeviceDiscovery(private val hosts: List<String>) : AdbDeviceDiscovery {

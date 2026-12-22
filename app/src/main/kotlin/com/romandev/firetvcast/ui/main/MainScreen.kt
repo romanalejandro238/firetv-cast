@@ -162,7 +162,7 @@ internal fun MainScreen(
     // [MAX_CONTENT_WIDTH].
     Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
       if (tvHost != null) {
-        ConnectedTvHeader(tvHost = tvHost)
+        ConnectedTvHeader(tvHost = tvHost, adbTestState = adbTestState)
       }
 
       Column(
@@ -206,51 +206,87 @@ internal fun MainScreen(
 /**
  * Encabezado fijo (no se va con el scroll) que solo aparece una vez que hay una tele
  * seleccionada — con su propio fondo para resaltarlo del resto del contenido, distinto de la
- * barra superior (que siempre muestra el nombre de la app, conectada o no).
+ * barra superior (que siempre muestra el nombre de la app, conectada o no). El estilo y el
+ * texto reflejan [adbTestState]: tener una tele *seleccionada* ([tvHost] no nulo) no significa
+ * que la conexión ADB con ella haya funcionado — antes decía "Conectado" siempre que hubiera una
+ * tele guardada, incluso justo después de que "Probar conexión" reportara una falla real.
  */
 @Composable
-private fun ConnectedTvHeader(tvHost: String) {
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    color = MaterialTheme.colorScheme.secondaryContainer,
-    tonalElevation = 1.dp,
-  ) {
+private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState) {
+  val (containerColor, dotColor, dotIcon, label) = when (adbTestState) {
+    is AdbTestState.Success ->
+      Quadruple(
+        MaterialTheme.colorScheme.secondaryContainer,
+        MaterialTheme.colorScheme.primary,
+        Icons.Filled.CheckCircle,
+        "Conectado",
+      )
+    is AdbTestState.Failure ->
+      Quadruple(
+        MaterialTheme.colorScheme.errorContainer,
+        MaterialTheme.colorScheme.error,
+        Icons.Filled.Error,
+        "No se pudo conectar",
+      )
+    AdbTestState.Testing ->
+      Quadruple(
+        MaterialTheme.colorScheme.surfaceVariant,
+        MaterialTheme.colorScheme.onSurfaceVariant,
+        Icons.Filled.Tv,
+        "Conectando...",
+      )
+    AdbTestState.Idle ->
+      Quadruple(
+        MaterialTheme.colorScheme.surfaceVariant,
+        MaterialTheme.colorScheme.onSurfaceVariant,
+        Icons.Filled.Tv,
+        "Seleccionada, sin probar conexión",
+      )
+  }
+  val onContainerColor = when (adbTestState) {
+    is AdbTestState.Failure -> MaterialTheme.colorScheme.onErrorContainer
+    is AdbTestState.Success -> MaterialTheme.colorScheme.onSecondaryContainer
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
+  }
+
+  Surface(modifier = Modifier.fillMaxWidth(), color = containerColor, tonalElevation = 1.dp) {
     Row(
       modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary) {
+      Surface(shape = CircleShape, color = dotColor) {
         Icon(
           Icons.Filled.Tv,
           contentDescription = null,
-          tint = MaterialTheme.colorScheme.onPrimary,
+          tint = MaterialTheme.colorScheme.surface,
           modifier = Modifier.padding(6.dp).size(16.dp),
         )
       }
       Column(modifier = Modifier.weight(1f)) {
         Text(
-          text = "Conectado",
+          text = label,
           style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f),
+          color = onContainerColor.copy(alpha = 0.85f),
         )
         Text(
           text = tvHost,
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.SemiBold,
-          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          color = onContainerColor,
           maxLines = 1,
         )
       }
-      Icon(
-        Icons.Filled.CheckCircle,
-        contentDescription = "Conectado",
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(18.dp),
-      )
+      if (adbTestState == AdbTestState.Testing) {
+        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = dotColor)
+      } else {
+        Icon(dotIcon, contentDescription = label, tint = dotColor, modifier = Modifier.size(18.dp))
+      }
     }
   }
 }
+
+private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 private fun SectionHeader(icon: ImageVector, title: String) {

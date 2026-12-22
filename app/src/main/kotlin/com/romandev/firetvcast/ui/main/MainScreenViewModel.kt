@@ -34,6 +34,15 @@ class MainScreenViewModel(
   private val _receiverInstallState = MutableStateFlow<ReceiverInstallState>(ReceiverInstallState.Idle)
   val receiverInstallState: StateFlow<ReceiverInstallState> = _receiverInstallState.asStateFlow()
 
+  init {
+    // Al elegir una tele desde la lista ya se prueba sola (ver selectTvHost), pero al cerrar y
+    // reabrir la app con una tele ya guardada de antes, este ViewModel se construye de nuevo sin
+    // pasar por selectTvHost - se quedaba con el encabezado en gris ("seleccionada, sin probar")
+    // hasta que el usuario tocaba "Probar conexión" a mano. Roman lo señaló en vivo: "se queda sin
+    // conexión, siempre se tiene que validar manualmente".
+    if (_tvHost.value != null) testAdbConnection()
+  }
+
   fun discoverTv() {
     _discoveryState.value = DiscoveryState.Searching
     viewModelScope.launch {

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Tv
@@ -92,6 +93,7 @@ fun MainScreen(
     onSearchTvClick = viewModel::discoverTv,
     onTvSelected = viewModel::selectTvHost,
     onTestAdbClick = viewModel::testAdbConnection,
+    onDisconnectClick = viewModel::disconnectTv,
     onSendContentClick = { onItemClick(SendRoute()) },
     onHistoryClick = { onItemClick(com.romandev.firetvcast.History) },
     onBrowserClick = { onItemClick(com.romandev.firetvcast.Browser()) },
@@ -116,6 +118,7 @@ internal fun MainScreen(
   onSearchTvClick: () -> Unit = {},
   onTvSelected: (String) -> Unit = {},
   onTestAdbClick: () -> Unit = {},
+  onDisconnectClick: () -> Unit = {},
   onSendContentClick: () -> Unit = {},
   onHistoryClick: () -> Unit = {},
   onBrowserClick: () -> Unit = {},
@@ -162,7 +165,7 @@ internal fun MainScreen(
     // [MAX_CONTENT_WIDTH].
     Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
       if (tvHost != null) {
-        ConnectedTvHeader(tvHost = tvHost, adbTestState = adbTestState)
+        ConnectedTvHeader(tvHost = tvHost, adbTestState = adbTestState, onDisconnectClick = onDisconnectClick)
       }
 
       Column(
@@ -212,7 +215,7 @@ internal fun MainScreen(
  * tele guardada, incluso justo después de que "Probar conexión" reportara una falla real.
  */
 @Composable
-private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState) {
+private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState, onDisconnectClick: () -> Unit) {
   val (containerColor, dotColor, dotIcon, label) = when (adbTestState) {
     is AdbTestState.Success ->
       Quadruple(
@@ -281,6 +284,14 @@ private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState) {
         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = dotColor)
       } else {
         Icon(dotIcon, contentDescription = label, tint = dotColor, modifier = Modifier.size(18.dp))
+      }
+      IconButton(onClick = onDisconnectClick, modifier = Modifier.size(28.dp)) {
+        Icon(
+          Icons.AutoMirrored.Filled.Logout,
+          contentDescription = "Desconectar tele",
+          tint = onContainerColor,
+          modifier = Modifier.size(18.dp),
+        )
       }
     }
   }

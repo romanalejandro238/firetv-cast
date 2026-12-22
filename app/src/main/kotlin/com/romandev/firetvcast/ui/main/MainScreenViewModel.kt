@@ -10,6 +10,7 @@ import com.romandev.firetvcast.data.TvHostStore
 import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbTimeoutException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +52,16 @@ class MainScreenViewModel(
     _tvHost.value = host
     _discoveryState.value = DiscoveryState.Idle
     _adbTestState.value = AdbTestState.Idle
+    testAdbConnection()
+  }
+
+  /** Quita la tele seleccionada (vuelve al estado "ninguna tele"), sin borrar nada más — para
+   * elegir otra o reintentar el pareo ADB desde cero si algo quedó mal (ej. la llave RSA cambió
+   * tras borrar los datos de la app y la tele sigue recordando la llave vieja). */
+  fun disconnectTv() {
+    tvHostStore.clear()
+    _tvHost.value = null
+    _adbTestState.value = AdbTestState.Idle
   }
 
   fun testAdbConnection() {
@@ -80,8 +91,9 @@ class MainScreenViewModel(
     is AdbAuthException ->
       "La tele pidió autorizar esta conexión. Revisa su pantalla, acepta el diálogo (marca " +
         "\"Permitir siempre\") y vuelve a intentar."
-    is AdbTimeoutException ->
-      "La tele no respondió a tiempo. Revisa que esté encendida y vuelve a intentar."
+    is AdbTimeoutException, is TimeoutCancellationException ->
+      "La tele no respondió a tiempo. Revisa que esté encendida, en la misma red Wi-Fi, y que " +
+        "la depuración ADB siga activada, y vuelve a intentar."
     is AdbConnectException ->
       "No se pudo conectar con la tele. Revisa que esté encendida y en la misma red Wi-Fi."
     else -> "Ocurrió un error inesperado (${throwable::class.simpleName})."

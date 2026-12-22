@@ -9,6 +9,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.romandev.firetvcast.ui.browser.BrowserHistoryScreen
+import com.romandev.firetvcast.ui.browser.BrowserScreen
 import com.romandev.firetvcast.ui.history.HistoryScreen
 import com.romandev.firetvcast.ui.main.MainScreen
 import com.romandev.firetvcast.ui.send.SendScreen
@@ -48,6 +50,29 @@ fun MainNavigation(sharedUrlEvent: SharedUrlEvent? = null) {
           HistoryScreen(
             onBack = { backStack.removeLastOrNull() },
             onResend = { url -> backStack.add(Send(url)) },
+          )
+        }
+        entry<Browser> { browser ->
+          BrowserScreen(
+            openUrl = browser.openUrl,
+            onBack = { backStack.removeLastOrNull() },
+            // No saca al navegador del backstack: "Volver" desde el envío/control remoto regresa
+            // aquí con las pestañas intactas, en vez de perderlas al pasar por Main.
+            onSendToTv = { url -> backStack.add(Send(url)) },
+            onOpenHistory = { backStack.add(BrowserHistory) },
+          )
+        }
+        entry<BrowserHistory> {
+          BrowserHistoryScreen(
+            onBack = { backStack.removeLastOrNull() },
+            // Pop de BrowserHistory + push de un Browser nuevo con la URL elegida: no reutiliza la
+            // instancia de Browser que quedó más abajo en el backstack (seguiría viva si el
+            // usuario vuelve atrás más veces), pero abre la página de una, que es lo que importa
+            // al reabrir algo del historial.
+            onOpenPage = { url ->
+              backStack.removeLastOrNull()
+              backStack.add(Browser(openUrl = url))
+            },
           )
         }
       },

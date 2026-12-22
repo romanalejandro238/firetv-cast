@@ -1,14 +1,17 @@
 package com.romandev.firetvcast.ui.send
 
 import com.romandev.firetvcast.data.AdbClient
+import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.SentItem
 import com.romandev.firetvcast.data.ServerOption
+import com.romandev.firetvcast.data.SmartTubeReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
+import com.romandev.firetvcast.data.YoutubeLaunchOutcome
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -249,14 +252,122 @@ class SendScreenViewModelTest {
     assertEquals(true, state.friendlyMessage.contains("autorizar"))
   }
 
+  @Test
+  fun send_youtubeWatchUrl_doesNotUseUrlResolverAndSendsToSmartTube() = sendScreenTest {
+    val resolver = FakeUrlResolver()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(SendState.YoutubeSuccess("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), viewModel.state.value)
+    assertEquals(false, resolver.resolveWasCalled)
+  }
+
+  @Test
+  fun send_youtuBeShortUrl_isDetectedAsYoutube() = sendScreenTest {
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"))
+    viewModel.send("https://youtu.be/dQw4w9WgXcQ")
+    val state = viewModel.state.value
+    check(state is SendState.YoutubeSuccess)
+  }
+
+  @Test
+  fun send_youtubeUrl_smartTubeNotInstalled_opensDownloaderWithResolvedApkUrl() = sendScreenTest {
+    val adbClient = FakeAdbClient(
+      youtubeLaunchResult = Result.success(YoutubeLaunchOutcome.OPENED_DOWNLOADER),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      smartTubeReleaseResolver = FakeSmartTubeReleaseResolver("https://example.com/smarttube_stable.apk"),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(
+      SendState.YoutubeAppMissing("https://example.com/smarttube_stable.apk", downloaderOpened = true),
+      viewModel.state.value,
+    )
+    assertEquals("https://example.com/smarttube_stable.apk", adbClient.lastSmartTubeApkUrl)
+  }
+
+  @Test
+  fun send_youtubeUrl_neitherSmartTubeNorDownloaderInstalled_opensAppstoreForDownloader() = sendScreenTest {
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = FakeAdbClient(
+        youtubeLaunchResult = Result.success(YoutubeLaunchOutcome.OPENED_APPSTORE_FOR_DOWNLOADER),
+      ),
+      smartTubeReleaseResolver = FakeSmartTubeReleaseResolver("https://example.com/smarttube_stable.apk"),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(
+      SendState.YoutubeAppMissing("https://example.com/smarttube_stable.apk", downloaderOpened = false),
+      viewModel.state.value,
+    )
+  }
+
+  @Test
+  fun send_lookalikeDomain_isNotTreatedAsYoutubeAndUsesUrlResolver() = sendScreenTest {
+    val resolver = FakeUrlResolver()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = resolver,
+      adbClient = FakeAdbClient(Result.success(Unit)),
+    )
+    viewModel.send("https://notyoutube.com/watch")
+    assertEquals(true, resolver.resolveWasCalled)
+  }
+
+  @Test
+  fun togglePlayPause_afterYoutubeSuccess_sendsStandardMediaKey() = sendScreenTest {
+    val adbClient = FakeAdbClient()
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    viewModel.togglePlayPause()
+    assertEquals(MediaKeyCode.PLAY_PAUSE, adbClient.lastMediaKeyCode)
+  }
+
+  @Test
+  fun seek_afterYoutubeSuccess_sendsFastForwardOrRewindMediaKey() = sendScreenTest {
+    val adbClient = FakeAdbClient()
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    viewModel.seek(forward = true)
+    assertEquals(MediaKeyCode.FAST_FORWARD, adbClient.lastMediaKeyCode)
+
+    viewModel.seek(forward = false)
+    assertEquals(MediaKeyCode.REWIND, adbClient.lastMediaKeyCode)
+  }
+
+  @Test
+  fun togglePlayPause_afterRegularSuccess_usesOwnReceiverBroadcastNotMediaKey() = sendScreenTest {
+    val adbClient = FakeAdbClient()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      urlResolver = FakeUrlResolver(outcome = ResolveOutcome.Resolved("https://example.com/video.mp4")),
+      adbClient = adbClient,
+    )
+    viewModel.send("https://example.com/watch")
+    viewModel.togglePlayPause()
+    assertEquals(null, adbClient.lastMediaKeyCode)
+  }
+
   private fun buildViewModel(
     urlResolver: UrlResolver = FakeUrlResolver(),
     adbClient: AdbClient = FakeAdbClient(Result.success(Unit)),
     tvHostStore: TvHostStore = FakeTvHostStore(host = null),
     historyStore: SendHistoryStore = FakeSendHistoryStore(),
     mediaProxyController: MediaProxyController = FakeMediaProxyController(),
-  ) = SendScreenViewModel(urlResolver, adbClient, tvHostStore, historyStore, mediaProxyController)
-    .also { createdViewModels += it }
+    smartTubeReleaseResolver: SmartTubeReleaseResolver = FakeSmartTubeReleaseResolver(),
+  ) = SendScreenViewModel(
+    urlResolver,
+    adbClient,
+    tvHostStore,
+    historyStore,
+    mediaProxyController,
+    smartTubeReleaseResolver,
+  ).also { createdViewModels += it }
 }
 
 private class FakeMediaProxyController : MediaProxyController {
@@ -289,12 +400,30 @@ private class FakeUrlResolver(
     serverResolveResults[serverUrl] ?: ResolveOutcome.Resolved(serverUrl)
 }
 
-private class FakeAdbClient(private val result: Result<Unit>) : AdbClient {
+private class FakeAdbClient(
+  private val result: Result<Unit> = Result.success(Unit),
+  private val youtubeLaunchResult: Result<YoutubeLaunchOutcome> = Result.success(YoutubeLaunchOutcome.SENT_TO_SMARTTUBE),
+) : AdbClient {
+  var lastSmartTubeApkUrl: String? = null
+    private set
+  var lastMediaKeyCode: MediaKeyCode? = null
+    private set
+
   override suspend fun testConnection(host: String, port: Int): Result<String> =
     Result.success("fake")
 
   override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
     result
+
+  override suspend fun launchYoutubeVideo(
+    host: String,
+    videoUrl: String,
+    smartTubeApkUrl: String,
+    port: Int,
+  ): Result<YoutubeLaunchOutcome> {
+    lastSmartTubeApkUrl = smartTubeApkUrl
+    return youtubeLaunchResult
+  }
 
   override suspend fun seekRelative(host: String, amountMs: Long, port: Int): Result<Unit> =
     result
@@ -310,6 +439,11 @@ private class FakeAdbClient(private val result: Result<Unit>) : AdbClient {
 
   override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
     Result.success(null)
+
+  override suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int): Result<Unit> {
+    lastMediaKeyCode = keycode
+    return result
+  }
 }
 
 private class FakeTvHostStore(host: String?) : TvHostStore {
@@ -318,4 +452,10 @@ private class FakeTvHostStore(host: String?) : TvHostStore {
   override fun set(host: String) {
     storedHost = host
   }
+}
+
+private class FakeSmartTubeReleaseResolver(
+  private val apkUrl: String = "https://example.com/smarttube_stable.apk",
+) : SmartTubeReleaseResolver {
+  override suspend fun resolveStableApkUrl(): String = apkUrl
 }

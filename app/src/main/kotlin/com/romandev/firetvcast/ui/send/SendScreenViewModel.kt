@@ -3,13 +3,16 @@ package com.romandev.firetvcast.ui.send
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.romandev.firetvcast.data.AdbClient
+import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.ServerOption
+import com.romandev.firetvcast.data.SmartTubeReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
+import com.romandev.firetvcast.data.YoutubeLaunchOutcome
 import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbTimeoutException
@@ -28,6 +31,7 @@ class SendScreenViewModel(
   private val tvHostStore: TvHostStore,
   private val historyStore: SendHistoryStore,
   private val mediaProxyController: MediaProxyController,
+  private val smartTubeReleaseResolver: SmartTubeReleaseResolver,
 ) : ViewModel() {
 
   val tvHost: String? get() = tvHostStore.get()
@@ -47,6 +51,11 @@ class SendScreenViewModel(
 
   /** Hay una lista de servidores guardada a la que se puede volver (ver [backToServerList]). */
   val canChooseAnotherServer: Boolean get() = !knownServers.isNullOrEmpty()
+
+  // true cuando el último envío exitoso fue a SmartTube: ahí [seekBy]/[togglePlayPause] tienen
+  // que mandar teclas de medios estándar (ver [MediaKeyCode]) en vez del broadcast propio, que
+  // solo entiende nuestro receptor.
+  private var controllingSmartTube = false
 
   private val _remoteControlMessage = MutableStateFlow<String?>(null)
 
@@ -68,11 +77,44 @@ class SendScreenViewModel(
     failedServerUrls.clear()
     lastAttemptedServerUrl = null
     lastInputUrl = trimmedUrl
+    controllingSmartTube = false
     when {
       host == null -> _state.value = SendState.NoTvSelected
       !looksLikeHttpUrl(trimmedUrl) -> _state.value = SendState.InvalidUrl
+      isYoutubeUrl(trimmedUrl) -> sendYoutubeLink(host, trimmedUrl)
       else -> resolveAndSend(host, trimmedUrl)
     }
+  }
+
+  /** YouTube no expone un archivo directo razonable para [UrlResolver], y aunque lo hiciera,
+   * Roman prefiere verlo con SmartTube en la tele — ver [AdbClient.launchYoutubeVideo]. */
+  private fun sendYoutubeLink(host: String, url: String) {
+    viewModelScope.launch {
+      _state.value = SendState.CheckingYoutubeApp
+      val apkUrl = smartTubeReleaseResolver.resolveStableApkUrl()
+      adbClient.launchYoutubeVideo(host, url, apkUrl).fold(
+        onSuccess = { outcome ->
+          _state.value = when (outcome) {
+            YoutubeLaunchOutcome.SENT_TO_SMARTTUBE -> {
+              lastInputUrl?.let(historyStore::add)
+              controllingSmartTube = true
+              SendState.YoutubeSuccess(url)
+            }
+            YoutubeLaunchOutcome.OPENED_DOWNLOADER -> SendState.YoutubeAppMissing(apkUrl, downloaderOpened = true)
+            YoutubeLaunchOutcome.OPENED_APPSTORE_FOR_DOWNLOADER ->
+              SendState.YoutubeAppMissing(apkUrl, downloaderOpened = false)
+          }
+        },
+        onFailure = { _state.value = SendState.Failure(friendlySendMessage(it), it.toString()) },
+      )
+    }
+  }
+
+  private fun isYoutubeUrl(url: String): Boolean {
+    // java.net.URI en vez de android.net.Uri: esta clase corre en tests unitarios de JVM pura
+    // (sin Robolectric), donde android.net.Uri no está disponible.
+    val host = runCatching { java.net.URI(url).host }.getOrNull()?.lowercase()
+    return host in YOUTUBE_HOSTS
   }
 
   /** El usuario eligió un servidor de la lista. */
@@ -106,16 +148,24 @@ class SendScreenViewModel(
     _state.value = SendState.Idle
   }
 
-  /** Adelanta o retrocede la reproducción en curso 10 segundos (solo con nuestro propio reproductor). */
+  /** Adelanta o retrocede la reproducción en curso. Con SmartTube es un salto fijo de ~10s (tecla
+   * de medios estándar — ver [MediaKeyCode]); con nuestro propio reproductor es exacto. */
   fun seek(forward: Boolean) = seekBy(if (forward) SEEK_STEP_MS else -SEEK_STEP_MS)
 
-  /** Salta el opening: adelanta 1:10 de un golpe (solo con nuestro propio reproductor). */
+  /** Salta el opening: adelanta 1:10 de un golpe (solo con nuestro propio reproductor: SmartTube
+   * no expone una forma de pedir un salto de un tamaño exacto por tecla de medios). */
   fun skipOpening() = seekBy(SKIP_OPENING_MS)
 
   private fun seekBy(amountMs: Long) {
     val host = tvHostStore.get() ?: return
     viewModelScope.launch {
-      adbClient.seekRelative(host, amountMs).fold(
+      val result = if (controllingSmartTube) {
+        val keycode = if (amountMs > 0) MediaKeyCode.FAST_FORWARD else MediaKeyCode.REWIND
+        adbClient.sendMediaKeyEvent(host, keycode)
+      } else {
+        adbClient.seekRelative(host, amountMs)
+      }
+      result.fold(
         onSuccess = { _remoteControlMessage.value = null },
         onFailure = { _remoteControlMessage.value = friendlyRemoteControlMessage(it) },
       )
@@ -133,11 +183,17 @@ class SendScreenViewModel(
     }
   }
 
-  /** Pausa o reanuda la reproducción en curso (solo funciona con nuestro propio reproductor). */
+  /** Pausa o reanuda la reproducción en curso, con nuestro propio reproductor o con SmartTube
+   * (tecla de medios estándar — ver [MediaKeyCode]). */
   fun togglePlayPause() {
     val host = tvHostStore.get() ?: return
     viewModelScope.launch {
-      adbClient.togglePlayPause(host).fold(
+      val result = if (controllingSmartTube) {
+        adbClient.sendMediaKeyEvent(host, MediaKeyCode.PLAY_PAUSE)
+      } else {
+        adbClient.togglePlayPause(host)
+      }
+      result.fold(
         onSuccess = { _remoteControlMessage.value = null },
         onFailure = { _remoteControlMessage.value = friendlyRemoteControlMessage(it) },
       )
@@ -269,6 +325,8 @@ class SendScreenViewModel(
     private const val SEEK_STEP_MS = 10_000L
     private const val SKIP_OPENING_MS = 70_000L
     private const val STATUS_POLL_INTERVAL_MS = 1_000L
+    private val YOUTUBE_HOSTS =
+      setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
   }
 }
 
@@ -282,4 +340,16 @@ sealed interface SendState {
   object InvalidUrl : SendState
   data class ChooseServer(val servers: List<ServerOption>, val failedServerUrls: Set<String>) : SendState
   data class Failure(val friendlyMessage: String, val detail: String) : SendState
+
+  /** Buscando SmartTube/Downloader en la tele (ver [AdbClient.launchYoutubeVideo]). */
+  object CheckingYoutubeApp : SendState
+
+  /** El enlace de YouTube se mandó a SmartTube. */
+  data class YoutubeSuccess(val videoUrl: String) : SendState
+
+  /** SmartTube no está instalada. [apkUrl] es la liga del APK ya resuelta (ver
+   * [SmartTubeReleaseResolver]), por si Roman la tiene que pegar a mano. [downloaderOpened] dice
+   * si se abrió Downloader con esa liga (true) o su ficha en la Amazon Appstore (false, porque
+   * tampoco Downloader estaba instalada). */
+  data class YoutubeAppMissing(val apkUrl: String, val downloaderOpened: Boolean) : SendState
 }

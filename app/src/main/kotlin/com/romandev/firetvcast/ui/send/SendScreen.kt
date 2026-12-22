@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
@@ -52,7 +53,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ClipboardManager
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,7 +65,9 @@ import com.romandev.firetvcast.data.DefaultAdbClient
 import com.romandev.firetvcast.data.DefaultMediaProxyController
 import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.DefaultTvHostStore
+import com.romandev.firetvcast.data.GitHubSmartTubeReleaseResolver
 import com.romandev.firetvcast.data.HtmlPageTitleResolver
+import com.romandev.firetvcast.data.HtmlYoutubeDurationResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.WebViewUrlResolver
@@ -82,6 +88,8 @@ fun SendScreen(
         DefaultTvHostStore(context),
         DefaultSendHistoryStore(context),
         DefaultMediaProxyController(context),
+        GitHubSmartTubeReleaseResolver(),
+        HtmlYoutubeDurationResolver(),
         HtmlPageTitleResolver(),
       )
     }
@@ -223,6 +231,105 @@ internal fun SendScreen(
           onTogglePlayPause = onTogglePlayPause,
           onSeekToFraction = onSeekToFraction,
         )
+      } else if (state is SendState.YoutubeSuccess) {
+        SmartTubeRemoteControls(
+          remoteControlMessage = remoteControlMessage,
+          playbackStatus = playbackStatus,
+          onSeek = onSeek,
+          onAdjustVolume = onAdjustVolume,
+          onTogglePlayPause = onTogglePlayPause,
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Transporte básico (play/pausa, avance/retroceso de ~10s, volumen) para cuando el video se
+ * mandó a SmartTube: a diferencia de [RemoteControls], sin barra de progreso ni "saltar opening"
+ * exacto — SmartTube no expone la duración del video ni un salto de tamaño arbitrario por tecla
+ * de medios (ver [com.romandev.firetvcast.data.AdbClient.sendMediaKeyEvent]).
+ */
+@Composable
+private fun SmartTubeRemoteControls(
+  remoteControlMessage: String?,
+  playbackStatus: PlaybackStatus?,
+  onSeek: (Boolean) -> Unit,
+  onAdjustVolume: (Boolean) -> Unit,
+  onTogglePlayPause: () -> Unit,
+) {
+  Card(
+    modifier = Modifier.fillMaxWidth(),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+  ) {
+    Column(
+      modifier = Modifier.padding(20.dp),
+      verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+      Text(
+        text = "Control remoto",
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+      )
+
+      // seekEnabled = false: SmartTube no expone un salto a una posición exacta por ADB, así que
+      // arrastrar/tocar la barra no haría nada — se muestra el progreso, pero no es interactiva.
+      ProgressBar(playbackStatus = playbackStatus, onSeekToFraction = {}, seekEnabled = false)
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        TransportButton(
+          icon = Icons.Filled.FastRewind,
+          label = "Retroceder",
+          size = 48.dp,
+          onClick = { onSeek(false) },
+        )
+        FilledIconButton(
+          onClick = onTogglePlayPause,
+          modifier = Modifier.size(72.dp),
+          colors = IconButtonDefaults.filledIconButtonColors(
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+          ),
+        ) {
+          Icon(
+            Icons.Filled.PlayCircle,
+            contentDescription = "Pausar o reanudar",
+            modifier = Modifier.size(40.dp),
+          )
+        }
+        TransportButton(
+          icon = Icons.Filled.FastForward,
+          label = "Adelantar",
+          size = 48.dp,
+          onClick = { onSeek(true) },
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        TransportButton(Icons.AutoMirrored.Filled.VolumeDown, "Bajar volumen", 40.dp, onClick = { onAdjustVolume(false) })
+        Text(
+          text = "Volumen",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier = Modifier.padding(horizontal = 16.dp),
+        )
+        TransportButton(Icons.AutoMirrored.Filled.VolumeUp, "Subir volumen", 40.dp, onClick = { onAdjustVolume(true) })
+      }
+
+      if (remoteControlMessage != null) {
+        Text(
+          text = remoteControlMessage,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+        )
       }
     }
   }
@@ -323,12 +430,19 @@ private fun RemoteControls(
 }
 
 @Composable
-private fun ProgressBar(playbackStatus: PlaybackStatus?, onSeekToFraction: (Float) -> Unit) {
+private fun ProgressBar(
+  playbackStatus: PlaybackStatus?,
+  onSeekToFraction: (Float) -> Unit,
+  // false para SmartTube: no expone un salto a una posición exacta por ADB, así que la barra se
+  // ve (posición/buffer en vivo) pero no responde a toques/arrastre.
+  seekEnabled: Boolean = true,
+) {
   // Mientras se arrastra, se muestra la posición arrastrada en vez de la que llega del polling
   // (cada ~1s) — si no, el valor "saltaría" de vuelta a mitad del gesto.
   var dragFraction by remember { mutableStateOf<Float?>(null) }
   val durationMs = playbackStatus?.durationMs?.takeIf { it > 0 }
   val enabled = durationMs != null
+  val gestureEnabled = enabled && seekEnabled
   val liveFraction = if (durationMs != null) {
     (playbackStatus!!.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
   } else {
@@ -356,14 +470,14 @@ private fun ProgressBar(playbackStatus: PlaybackStatus?, onSeekToFraction: (Floa
       modifier = Modifier
         .fillMaxWidth()
         .height(32.dp)
-        .pointerInput(enabled) {
-          if (!enabled) return@pointerInput
+        .pointerInput(gestureEnabled) {
+          if (!gestureEnabled) return@pointerInput
           detectTapGestures { offset ->
             onSeekToFraction((offset.x / size.width).coerceIn(0f, 1f))
           }
         }
-        .pointerInput(enabled) {
-          if (!enabled) return@pointerInput
+        .pointerInput(gestureEnabled) {
+          if (!gestureEnabled) return@pointerInput
           detectHorizontalDragGestures(
             onDragEnd = {
               dragFraction?.let(onSeekToFraction)
@@ -436,9 +550,66 @@ private fun StateMessage(
   onChooseServer: (ServerOption) -> Unit,
   onBackToServerList: () -> Unit,
   onGoToTvSelection: () -> Unit,
+  clipboardManager: ClipboardManager = LocalClipboardManager.current,
 ) {
   when (state) {
     SendState.Idle -> Unit
+    SendState.CheckingYoutubeApp -> InfoRow("Buscando SmartTube en la tele...")
+    is SendState.YoutubeSuccess ->
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(
+              text = "Video de YouTube enviado a SmartTube. Revisa la tele.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+          if (!state.durationAvailable) {
+            Text(
+              text = "No se pudo calcular la duración del video, así que no habrá barra de " +
+                "progreso completa — el control remoto de abajo sigue funcionando igual.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    is SendState.YoutubeAppMissing ->
+      Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            Text(
+              text = if (state.downloaderOpened) {
+                "SmartTube no está instalada. Se abrió Downloader en la tele y ya está bajando " +
+                  "el APK más reciente — en la tele debería pedirte confirmar la instalación en " +
+                  "unos segundos. Si no pasa nada, pega esta liga a mano en Downloader:"
+              } else {
+                "Ni SmartTube ni Downloader están instaladas. Se abrió la ficha de Downloader " +
+                  "en la Amazon Appstore — instálala ahí y vuelve a enviar este video."
+              },
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
+          if (state.downloaderOpened) {
+            Text(
+              text = state.apkUrl,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(onClick = { clipboardManager.setText(AnnotatedString(state.apkUrl)) }) {
+              Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+              Text("  Copiar enlace")
+            }
+          }
+        }
+      }
     SendState.Resolving ->
       InfoRow(
         "Resolviendo el enlace del video... Si es una página web, puede tardar unos segundos " +

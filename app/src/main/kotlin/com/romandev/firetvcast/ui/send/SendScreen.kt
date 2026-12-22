@@ -66,6 +66,7 @@ import com.romandev.firetvcast.data.DefaultMediaProxyController
 import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.DefaultTvHostStore
 import com.romandev.firetvcast.data.GitHubSmartTubeReleaseResolver
+import com.romandev.firetvcast.data.HtmlYoutubeDurationResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.WebViewUrlResolver
@@ -87,6 +88,7 @@ fun SendScreen(
         DefaultSendHistoryStore(context),
         DefaultMediaProxyController(context),
         GitHubSmartTubeReleaseResolver(),
+        HtmlYoutubeDurationResolver(),
       )
     }
   },
@@ -230,6 +232,7 @@ internal fun SendScreen(
       } else if (state is SendState.YoutubeSuccess) {
         SmartTubeRemoteControls(
           remoteControlMessage = remoteControlMessage,
+          playbackStatus = playbackStatus,
           onSeek = onSeek,
           onAdjustVolume = onAdjustVolume,
           onTogglePlayPause = onTogglePlayPause,
@@ -248,6 +251,7 @@ internal fun SendScreen(
 @Composable
 private fun SmartTubeRemoteControls(
   remoteControlMessage: String?,
+  playbackStatus: PlaybackStatus?,
   onSeek: (Boolean) -> Unit,
   onAdjustVolume: (Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
@@ -265,6 +269,10 @@ private fun SmartTubeRemoteControls(
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSecondaryContainer,
       )
+
+      // seekEnabled = false: SmartTube no expone un salto a una posición exacta por ADB, así que
+      // arrastrar/tocar la barra no haría nada — se muestra el progreso, pero no es interactiva.
+      ProgressBar(playbackStatus = playbackStatus, onSeekToFraction = {}, seekEnabled = false)
 
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -420,12 +428,19 @@ private fun RemoteControls(
 }
 
 @Composable
-private fun ProgressBar(playbackStatus: PlaybackStatus?, onSeekToFraction: (Float) -> Unit) {
+private fun ProgressBar(
+  playbackStatus: PlaybackStatus?,
+  onSeekToFraction: (Float) -> Unit,
+  // false para SmartTube: no expone un salto a una posición exacta por ADB, así que la barra se
+  // ve (posición/buffer en vivo) pero no responde a toques/arrastre.
+  seekEnabled: Boolean = true,
+) {
   // Mientras se arrastra, se muestra la posición arrastrada en vez de la que llega del polling
   // (cada ~1s) — si no, el valor "saltaría" de vuelta a mitad del gesto.
   var dragFraction by remember { mutableStateOf<Float?>(null) }
   val durationMs = playbackStatus?.durationMs?.takeIf { it > 0 }
   val enabled = durationMs != null
+  val gestureEnabled = enabled && seekEnabled
   val liveFraction = if (durationMs != null) {
     (playbackStatus!!.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
   } else {
@@ -453,14 +468,14 @@ private fun ProgressBar(playbackStatus: PlaybackStatus?, onSeekToFraction: (Floa
       modifier = Modifier
         .fillMaxWidth()
         .height(32.dp)
-        .pointerInput(enabled) {
-          if (!enabled) return@pointerInput
+        .pointerInput(gestureEnabled) {
+          if (!gestureEnabled) return@pointerInput
           detectTapGestures { offset ->
             onSeekToFraction((offset.x / size.width).coerceIn(0f, 1f))
           }
         }
-        .pointerInput(enabled) {
-          if (!enabled) return@pointerInput
+        .pointerInput(gestureEnabled) {
+          if (!gestureEnabled) return@pointerInput
           detectHorizontalDragGestures(
             onDragEnd = {
               dragFraction?.let(onSeekToFraction)
@@ -543,17 +558,23 @@ private fun StateMessage(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
       ) {
-        Row(
-          modifier = Modifier.padding(16.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-          Text(
-            text = "Video de YouTube enviado a SmartTube. Revisa la tele.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.primary,
-          )
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(
+              text = "Video de YouTube enviado a SmartTube. Revisa la tele.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+          if (!state.durationAvailable) {
+            Text(
+              text = "No se pudo calcular la duración del video, así que no habrá barra de " +
+                "progreso completa — el control remoto de abajo sigue funcionando igual.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
       }
     is SendState.YoutubeAppMissing ->

@@ -53,11 +53,23 @@ interface AdbClient {
    * Manda una tecla de medios estándar de Android (confirmado en vivo contra una tele real:
    * SmartTube sí responde a estas, porque publica su propia `MediaSession` — a diferencia de
    * [togglePlayPause]/[seekRelative], que solo entienden el broadcast propio de nuestro
-   * reproductor). No hay forma confiable de leer la duración total del video de SmartTube por
-   * esta vía, así que esto no sirve para una barra de progreso, solo para transporte básico.
+   * reproductor). No hay forma de pedir por esta vía un salto a una posición exacta (solo
+   * play/pausa y avance/retroceso de tamaño fijo), así que [seekTo] no tiene equivalente para
+   * SmartTube.
    */
   suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int = 5555): Result<Unit>
+
+  /**
+   * Posición/buffer actuales que SmartTube publica en su `MediaSession`, leídos de
+   * `dumpsys media_session` (confirmado en vivo contra una tele real). `null` si SmartTube no
+   * tiene ahora mismo una sesión activa ahí (se cerró, no hay nada reproduciéndose) — no es un
+   * error, solo nada que mostrar todavía. No trae la duración total del video: eso se calcula
+   * aparte, antes de mandarlo — ver [YoutubeDurationResolver].
+   */
+  suspend fun getSmartTubePlaybackPosition(host: String, port: Int = 5555): Result<SmartTubePlaybackPosition?>
 }
+
+data class SmartTubePlaybackPosition(val positionMs: Long, val bufferedPositionMs: Long, val isPlaying: Boolean)
 
 enum class MediaKeyCode(internal val androidKeycodeName: String) {
   PLAY_PAUSE("KEYCODE_MEDIA_PLAY_PAUSE"),
@@ -219,6 +231,29 @@ class DefaultAdbClient(context: Context) : AdbClient {
       }
     }
 
+  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val response = dadb.shell("dumpsys media_session")
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+          parseSmartTubePlaybackPosition(response.output)
+        }
+      }
+    }
+
+  private fun parseSmartTubePlaybackPosition(dumpsysOutput: String): SmartTubePlaybackPosition? {
+    val match = SMARTTUBE_SESSION_REGEX.find(dumpsysOutput) ?: return null
+    val (state, position, buffered) = match.destructured
+    return SmartTubePlaybackPosition(
+      positionMs = position.toLong(),
+      bufferedPositionMs = buffered.toLong(),
+      isPlaying = state.toInt() == PLAYBACK_STATE_PLAYING,
+    )
+  }
+
   /**
    * Si nuestro propio reproductor ([RECEIVER_PACKAGE]) está instalado en la tele, lo usa
    * directamente (control total: seek exacto). Si no, cae de vuelta al intent genérico de video,
@@ -283,5 +318,14 @@ class DefaultAdbClient(context: Context) : AdbClient {
     private const val DOWNLOADER_APPSTORE_URL = "http://www.amazon.com/gp/mas/dl/android?p=$DOWNLOADER_PACKAGE"
     private val STATUS_ROW_REGEX =
       Regex("""position_ms=(-?\d+),\s*duration_ms=(-?\d+),\s*is_playing=(\d+),\s*buffered_position_ms=(-?\d+)""")
+    // PlaybackStateCompat.STATE_PLAYING.
+    private const val PLAYBACK_STATE_PLAYING = 3
+    // Busca el bloque de sesión de SmartTube en "dumpsys media_session" y lee su PlaybackState
+    // inmediatamente después (formato confirmado en vivo contra una tele real: "position=" y
+    // "buffered position=" vienen en esa misma línea, no antes).
+    private val SMARTTUBE_SESSION_REGEX = Regex(
+      "${Regex.escape(SMARTTUBE_PACKAGE)} ${Regex.escape(SMARTTUBE_PACKAGE)}/${Regex.escape(SMARTTUBE_PACKAGE)}" +
+        """[\s\S]*?state=PlaybackState \{state=(\d+), position=(-?\d+), buffered position=(-?\d+)""",
+    )
   }
 }

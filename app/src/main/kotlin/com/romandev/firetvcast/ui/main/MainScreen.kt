@@ -349,7 +349,10 @@ private fun HelpDialog(onDismiss: () -> Unit) {
           "del proyecto y se la manda a Downloader en la tele, que la baja e instala sola (o " +
           "abre la ficha de Downloader en la Amazon Appstore si tampoco esa está instalada).\n\n" +
           "7. Con SmartTube también tienes control remoto (play/pausa, avanzar/retroceder, " +
-          "volumen), aunque sin barra de progreso — SmartTube no expone la duración del video."
+          "volumen) y barra de progreso, calculada aparte porque SmartTube no expone la " +
+          "duración del video — si no se puede calcular, la app te avisa y sigues viendo el " +
+          "tiempo transcurrido sin barra completa. No se puede arrastrar para saltar a un punto " +
+          "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo."
       )
     },
     confirmButton = {

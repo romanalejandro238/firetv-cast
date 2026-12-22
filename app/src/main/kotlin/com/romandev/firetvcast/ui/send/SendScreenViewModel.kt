@@ -12,6 +12,7 @@ import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.SmartTubeReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
+import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
 import dadb.AdbAuthException
 import dadb.AdbConnectException
@@ -32,6 +33,7 @@ class SendScreenViewModel(
   private val historyStore: SendHistoryStore,
   private val mediaProxyController: MediaProxyController,
   private val smartTubeReleaseResolver: SmartTubeReleaseResolver,
+  private val youtubeDurationResolver: YoutubeDurationResolver,
 ) : ViewModel() {
 
   val tvHost: String? get() = tvHostStore.get()
@@ -57,6 +59,12 @@ class SendScreenViewModel(
   // solo entiende nuestro receptor.
   private var controllingSmartTube = false
 
+  // Duración real del video de YouTube en curso con SmartTube, calculada aparte (ver
+  // [YoutubeDurationResolver]) porque SmartTube no la expone por ADB. null si no se pudo
+  // calcular — entonces no hay barra de progreso completa, solo el tiempo transcurrido.
+  private var smartTubeDurationMs: Long? = null
+  private var smartTubeStatusPollingJob: Job? = null
+
   private val _remoteControlMessage = MutableStateFlow<String?>(null)
 
   /** Mensaje de error de un control remoto (volumen/avance); null si el último intento salió bien. */
@@ -78,6 +86,8 @@ class SendScreenViewModel(
     lastAttemptedServerUrl = null
     lastInputUrl = trimmedUrl
     controllingSmartTube = false
+    smartTubeStatusPollingJob?.cancel()
+    smartTubeDurationMs = null
     when {
       host == null -> _state.value = SendState.NoTvSelected
       !looksLikeHttpUrl(trimmedUrl) -> _state.value = SendState.InvalidUrl
@@ -98,7 +108,10 @@ class SendScreenViewModel(
             YoutubeLaunchOutcome.SENT_TO_SMARTTUBE -> {
               lastInputUrl?.let(historyStore::add)
               controllingSmartTube = true
-              SendState.YoutubeSuccess(url)
+              smartTubeDurationMs = youtubeDurationResolver.resolveDurationMs(url)
+              _playbackStatus.value = null
+              startSmartTubeStatusPolling(host)
+              SendState.YoutubeSuccess(url, durationAvailable = smartTubeDurationMs != null)
             }
             YoutubeLaunchOutcome.OPENED_DOWNLOADER -> SendState.YoutubeAppMissing(apkUrl, downloaderOpened = true)
             YoutubeLaunchOutcome.OPENED_APPSTORE_FOR_DOWNLOADER ->
@@ -200,8 +213,11 @@ class SendScreenViewModel(
     }
   }
 
-  /** El usuario soltó la barra de progreso en [fraction] (0f a 1f) de la duración actual. */
+  /** El usuario soltó la barra de progreso en [fraction] (0f a 1f) de la duración actual. Sin
+   * efecto con SmartTube: no expone un salto a una posición exacta por ADB (la UI ya deshabilita
+   * el arrastre en ese caso, pero se cubre aquí también por si acaso). */
   fun seekToFraction(fraction: Float) {
+    if (controllingSmartTube) return
     val host = tvHostStore.get() ?: return
     val durationMs = _playbackStatus.value?.durationMs?.takeIf { it > 0 } ?: return
     val positionMs = (durationMs * fraction.coerceIn(0f, 1f)).toLong()
@@ -222,6 +238,24 @@ class SendScreenViewModel(
     statusPollingJob = viewModelScope.launch {
       while (isActive) {
         adbClient.getPlaybackStatus(host).onSuccess { status -> _playbackStatus.value = status }
+        delay(STATUS_POLL_INTERVAL_MS)
+      }
+    }
+  }
+
+  /** Igual que [startStatusPolling] pero para SmartTube: combina la posición/buffer en vivo (ver
+   * [AdbClient.getSmartTubePlaybackPosition]) con [smartTubeDurationMs], calculada aparte una
+   * sola vez. Si falla una lectura puntual, simplemente no actualiza nada en ese tick (no hay
+   * `onFailure`) — es sondeo de fondo, no debe tirar ningún error visible por una falla pasajera. */
+  private fun startSmartTubeStatusPolling(host: String) {
+    smartTubeStatusPollingJob?.cancel()
+    smartTubeStatusPollingJob = viewModelScope.launch {
+      while (isActive) {
+        adbClient.getSmartTubePlaybackPosition(host).onSuccess { position ->
+          _playbackStatus.value = position?.let {
+            PlaybackStatus(it.positionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
+          }
+        }
         delay(STATUS_POLL_INTERVAL_MS)
       }
     }
@@ -316,6 +350,7 @@ class SendScreenViewModel(
   public override fun onCleared() {
     super.onCleared()
     statusPollingJob?.cancel()
+    smartTubeStatusPollingJob?.cancel()
     // El servicio en primer plano del proxy solo hace falta mientras el usuario está viendo
     // esta pantalla — ver [MediaProxyController.buildProxyUrl].
     mediaProxyController.stop()
@@ -344,8 +379,10 @@ sealed interface SendState {
   /** Buscando SmartTube/Downloader en la tele (ver [AdbClient.launchYoutubeVideo]). */
   object CheckingYoutubeApp : SendState
 
-  /** El enlace de YouTube se mandó a SmartTube. */
-  data class YoutubeSuccess(val videoUrl: String) : SendState
+  /** El enlace de YouTube se mandó a SmartTube. [durationAvailable]: si se pudo calcular la
+   * duración real del video (ver [YoutubeDurationResolver]) para la barra de progreso completa;
+   * si no, solo se muestra el tiempo transcurrido, sin duración ni barra llenándose. */
+  data class YoutubeSuccess(val videoUrl: String, val durationAvailable: Boolean) : SendState
 
   /** SmartTube no está instalada. [apkUrl] es la liga del APK ya resuelta (ver
    * [SmartTubeReleaseResolver]), por si Roman la tiene que pegar a mano. [downloaderOpened] dice

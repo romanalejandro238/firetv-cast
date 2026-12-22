@@ -118,10 +118,27 @@ class DefaultAdbClient(context: Context) : AdbClient {
     AdbKeyPair.read(privateKeyFile, publicKeyFile)
   }
 
+  /**
+   * Abre la conexión, corre [block] y la cierra, con límite de tiempo real: `Dadb.create(...)`
+   * es una llamada bloqueante de `java.net.Socket`, no una función suspendida de Kotlin — un
+   * `withTimeout` de corrutina alrededor de ella no sirve de nada, porque el hilo nunca llega a
+   * un punto de suspensión mientras está bloqueado esperando el socket (confirmado en vivo:
+   * Roman seguía viendo la UI girar para siempre con ese wrapper puesto). El límite real tiene
+   * que dárselo al propio socket: `dadb` ya soporta `connectTimeout`/`socketTimeout` (los pasa a
+   * `Socket.connect(...)`/`setSoTimeout(...)`) y traduce un `SocketTimeoutException` a su propio
+   * [dadb.AdbTimeoutException] — sin pasarlos, el default de la librería es `0` (sin límite).
+   * [CONNECT_TIMEOUT_MS] cubre solo abrir el TCP (la tele ya se sabe alcanzable por el
+   * descubrimiento previo, así que no hace falta mucho margen); [SOCKET_TIMEOUT_MS] cubre toda
+   * lectura posterior, incluyendo esperar a que el usuario acepte el diálogo de autorización en
+   * la pantalla de la tele.
+   */
+  private fun <T> withAdb(host: String, port: Int, block: (Dadb) -> T): T =
+    Dadb.create(host, port, keyPair, CONNECT_TIMEOUT_MS, SOCKET_TIMEOUT_MS).use(block)
+
   override suspend fun testConnection(host: String, port: Int): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell("echo ok")
           "exitCode=${response.exitCode} output=${response.output.trim()}"
         }
@@ -131,7 +148,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun launchVideo(host: String, mediaUrl: String, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           // Encierra la URL en comillas simples para el shell de la tele; escapa cualquier
           // comilla simple que la propia URL traiga (poco común, pero posible en query strings).
           val shellSafeUrl = mediaUrl.replace("'", "'\\''")
@@ -151,7 +168,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   ): Result<YoutubeLaunchOutcome> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val shellSafeVideoUrl = videoUrl.replace("'", "'\\''")
           val shellSafeApkUrl = smartTubeApkUrl.replace("'", "'\\''")
           val response = dadb.shell(buildYoutubeLaunchCommand(shellSafeVideoUrl, shellSafeApkUrl))
@@ -166,7 +183,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun seekRelative(host: String, amountMs: Long, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell(
             "am broadcast -a $RECEIVER_SEEK_ACTION --el amountMs $amountMs -p $RECEIVER_PACKAGE",
           )
@@ -180,7 +197,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun adjustVolume(host: String, up: Boolean, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val keycode = if (up) "KEYCODE_VOLUME_UP" else "KEYCODE_VOLUME_DOWN"
           val response = dadb.shell("input keyevent $keycode")
           check(response.exitCode == 0) {
@@ -193,7 +210,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell("am broadcast -a $RECEIVER_PLAY_PAUSE_ACTION -p $RECEIVER_PACKAGE")
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
@@ -205,7 +222,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell(
             "am broadcast -a $RECEIVER_SEEK_TO_ACTION --el positionMs $positionMs -p $RECEIVER_PACKAGE",
           )
@@ -219,12 +236,12 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell("content query --uri content://$RECEIVER_STATUS_AUTHORITY/status")
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
           }
-          val match = STATUS_ROW_REGEX.find(response.output) ?: return@runCatching null
+          val match = STATUS_ROW_REGEX.find(response.output) ?: return@withAdb null
           val (positionMs, durationMs, isPlaying, bufferedPositionMs) = match.destructured
           PlaybackStatus(positionMs.toLong(), durationMs.toLong(), isPlaying == "1", bufferedPositionMs.toLong())
         }
@@ -234,7 +251,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell("input keyevent ${keycode.androidKeycodeName}")
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
@@ -246,7 +263,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val response = dadb.shell("dumpsys media_session")
           check(response.exitCode == 0) {
             "exitCode=${response.exitCode} output=${response.output.trim()}"
@@ -259,7 +276,7 @@ class DefaultAdbClient(context: Context) : AdbClient {
   override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
     withContext(Dispatchers.IO) {
       runCatching {
-        Dadb.create(host, port, keyPair).use { dadb ->
+        withAdb(host, port) { dadb ->
           val shellSafeApkUrl = receiverApkUrl.replace("'", "'\\''")
           val response = dadb.shell(buildReceiverInstallCommand(shellSafeApkUrl))
           check(response.exitCode == 0) {
@@ -354,6 +371,11 @@ class DefaultAdbClient(context: Context) : AdbClient {
   }
 
   companion object {
+    // Solo abrir el TCP — la tele ya se sabe alcanzable por el descubrimiento previo.
+    private const val CONNECT_TIMEOUT_MS = 5_000
+    // Cubre cualquier lectura posterior, incluyendo esperar a que el usuario acepte el diálogo
+    // de autorización en la pantalla de la tele (caso legítimo, no un cuelgue).
+    private const val SOCKET_TIMEOUT_MS = 20_000
     private const val RECEIVER_PACKAGE = "com.romandev.firetvcast.receiver"
     private const val RECEIVER_ACTIVITY = ".PlayerActivity"
     private const val RECEIVER_SEEK_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_RELATIVE"

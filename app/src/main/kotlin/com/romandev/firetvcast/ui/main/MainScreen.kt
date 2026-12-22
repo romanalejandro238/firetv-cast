@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Tv
@@ -92,6 +93,7 @@ fun MainScreen(
     onSearchTvClick = viewModel::discoverTv,
     onTvSelected = viewModel::selectTvHost,
     onTestAdbClick = viewModel::testAdbConnection,
+    onDisconnectClick = viewModel::disconnectTv,
     onSendContentClick = { onItemClick(SendRoute()) },
     onHistoryClick = { onItemClick(com.romandev.firetvcast.History) },
     onBrowserClick = { onItemClick(com.romandev.firetvcast.Browser()) },
@@ -116,6 +118,7 @@ internal fun MainScreen(
   onSearchTvClick: () -> Unit = {},
   onTvSelected: (String) -> Unit = {},
   onTestAdbClick: () -> Unit = {},
+  onDisconnectClick: () -> Unit = {},
   onSendContentClick: () -> Unit = {},
   onHistoryClick: () -> Unit = {},
   onBrowserClick: () -> Unit = {},
@@ -162,7 +165,7 @@ internal fun MainScreen(
     // [MAX_CONTENT_WIDTH].
     Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
       if (tvHost != null) {
-        ConnectedTvHeader(tvHost = tvHost, adbTestState = adbTestState)
+        ConnectedTvHeader(tvHost = tvHost, adbTestState = adbTestState, onDisconnectClick = onDisconnectClick)
       }
 
       Column(
@@ -212,7 +215,7 @@ internal fun MainScreen(
  * tele guardada, incluso justo después de que "Probar conexión" reportara una falla real.
  */
 @Composable
-private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState) {
+private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState, onDisconnectClick: () -> Unit) {
   val (containerColor, dotColor, dotIcon, label) = when (adbTestState) {
     is AdbTestState.Success ->
       Quadruple(
@@ -281,6 +284,14 @@ private fun ConnectedTvHeader(tvHost: String, adbTestState: AdbTestState) {
         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = dotColor)
       } else {
         Icon(dotIcon, contentDescription = label, tint = dotColor, modifier = Modifier.size(18.dp))
+      }
+      IconButton(onClick = onDisconnectClick, modifier = Modifier.size(28.dp)) {
+        Icon(
+          Icons.AutoMirrored.Filled.Logout,
+          contentDescription = "Desconectar tele",
+          tint = onContainerColor,
+          modifier = Modifier.size(18.dp),
+        )
       }
     }
   }
@@ -506,21 +517,10 @@ private fun TvConnectionCard(
               style = MaterialTheme.typography.bodyMedium,
             )
           }
-        is AdbTestState.Success -> {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Text(
-              text = "Tele conectada correctamente",
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
-          }
-          Text(
-            text = adbTestState.detail,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
+        // Éxito: sin texto aquí a propósito — el encabezado fijo (ConnectedTvHeader) ya muestra
+        // "Conectado" en cuanto adbTestState es Success, así que repetirlo en esta tarjeta era
+        // redundante.
+        is AdbTestState.Success -> Unit
         is AdbTestState.Failure -> {
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
@@ -567,7 +567,13 @@ private fun HelpDialog(onDismiss: () -> Unit) {
           "exacto: con SmartTube solo hay avance/retroceso de tamaño fijo.\n\n" +
           "8. Si nuestra propia app receptora no está instalada en la tele (y todavía no está en " +
           "la Amazon Appstore), toca \"Instalar/actualizar receptor\": mismo mecanismo que con " +
-          "SmartTube, se la manda a Downloader en la tele."
+          "SmartTube, se la manda a Downloader en la tele.\n\n" +
+          "9. ¿Ya habías emparejado esta tele antes y ahora \"Probar conexión\" falla sin que la " +
+          "tele pida autorizar nada? Puede pasar si se borraron los datos de esta app (o se " +
+          "reinstaló): el teléfono pierde la llave que la tele tenía autorizada y genera una " +
+          "nueva, y a veces la tele no vuelve a pedir permiso para la llave nueva. Prueba apagar " +
+          "y volver a encender \"Depuración ADB\" en Opciones de desarrollador de la tele, y " +
+          "vuelve a intentar \"Probar conexión\"."
       )
     },
     confirmButton = {

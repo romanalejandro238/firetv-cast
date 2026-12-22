@@ -6,22 +6,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.Card
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -33,6 +25,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.SentItem
+import com.romandev.firetvcast.ui.common.SelectableHistoryList
 import com.romandev.firetvcast.ui.theme.FireTVCastTheme
 
 @Composable
@@ -46,55 +39,49 @@ fun HistoryScreen(
   },
 ) {
   val items by viewModel.items.collectAsStateWithLifecycle()
+  val selectionMode by viewModel.selectionMode.collectAsStateWithLifecycle()
+  val selectedUrls by viewModel.selectedUrls.collectAsStateWithLifecycle()
   HistoryScreen(
     items = items,
+    selectionMode = selectionMode,
+    selectedUrls = selectedUrls,
     onBack = onBack,
     onResend = onResend,
-    onClear = viewModel::clear,
+    onToggleSelectionMode = viewModel::toggleSelectionMode,
+    onToggleItemSelected = viewModel::toggleItemSelected,
+    onSelectAll = viewModel::selectAll,
+    onDeleteSelected = viewModel::deleteSelected,
     modifier = modifier,
   )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HistoryScreen(
   items: List<SentItem>,
+  selectionMode: Boolean = false,
+  selectedUrls: Set<String> = emptySet(),
   onBack: () -> Unit = {},
   onResend: (String) -> Unit = {},
-  onClear: () -> Unit = {},
+  onToggleSelectionMode: () -> Unit = {},
+  onToggleItemSelected: (String) -> Unit = {},
+  onSelectAll: () -> Unit = {},
+  onDeleteSelected: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
-  Scaffold(
+  SelectableHistoryList(
+    items = items,
+    idOf = SentItem::url,
+    selectionMode = selectionMode,
+    selectedIds = selectedUrls,
+    title = "Historial",
+    onBack = onBack,
+    onToggleSelectionMode = onToggleSelectionMode,
+    onToggleItemSelected = onToggleItemSelected,
+    onSelectAll = onSelectAll,
+    onDeleteSelected = onDeleteSelected,
     modifier = modifier,
-    topBar = {
-      CenterAlignedTopAppBar(
-        title = { Text("Historial") },
-        navigationIcon = {
-          IconButton(onClick = onBack) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
-          }
-        },
-        actions = {
-          if (items.isNotEmpty()) {
-            IconButton(onClick = onClear) {
-              Icon(Icons.Filled.DeleteOutline, contentDescription = "Borrar historial")
-            }
-          }
-        },
-        colors = TopAppBarDefaults.topAppBarColors(
-          containerColor = MaterialTheme.colorScheme.primaryContainer,
-          titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-          navigationIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-          actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        ),
-      )
-    },
-  ) { innerPadding ->
-    if (items.isEmpty()) {
-      Column(
-        modifier = Modifier.padding(innerPadding).padding(32.dp).fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
+    emptyContent = {
+      Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
         Icon(
           Icons.Filled.History,
           contentDescription = null,
@@ -107,19 +94,13 @@ internal fun HistoryScreen(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
-    } else {
-      LazyColumn(
-        modifier = Modifier.padding(innerPadding).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        items(items) { item -> HistoryRow(item, onResend) }
-      }
-    }
-  }
+    },
+    itemRow = { item, itemSelectionMode -> HistoryRow(item, itemSelectionMode, onResend) },
+  )
 }
 
 @Composable
-private fun HistoryRow(item: SentItem, onResend: (String) -> Unit) {
+private fun HistoryRow(item: SentItem, selectionMode: Boolean, onResend: (String) -> Unit) {
   Card(modifier = Modifier.fillMaxWidth()) {
     Row(
       modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth(),
@@ -127,15 +108,27 @@ private fun HistoryRow(item: SentItem, onResend: (String) -> Unit) {
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
       Column(modifier = Modifier.weight(1f)) {
-        Text(text = item.url, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+        Text(text = item.title ?: item.url, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+        if (item.title != null) {
+          Text(
+            text = item.url,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+          )
+        }
         Text(
           text = relativeTime(item.sentAtMillis),
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
-      IconButton(onClick = { onResend(item.url) }) {
-        Icon(Icons.Filled.Replay, contentDescription = "Reenviar")
+      // Oculto en modo selección: la fila completa ya es el objetivo del toque (ver
+      // SelectableHistoryList), este botón competiría por el mismo gesto.
+      if (!selectionMode) {
+        IconButton(onClick = { onResend(item.url) }) {
+          Icon(Icons.Filled.Replay, contentDescription = "Reenviar")
+        }
       }
     }
   }
@@ -148,6 +141,6 @@ private fun relativeTime(millis: Long): String =
 @Composable
 fun HistoryScreenPreview() {
   FireTVCastTheme {
-    HistoryScreen(items = listOf(SentItem("https://example.com/video.mp4", System.currentTimeMillis())))
+    HistoryScreen(items = listOf(SentItem("https://example.com/video.mp4", "Video de ejemplo", System.currentTimeMillis())))
   }
 }

@@ -2,11 +2,18 @@ package com.romandev.firetvcast.data
 
 import android.content.Context
 
-data class SentItem(val url: String, val sentAtMillis: Long)
+data class SentItem(val url: String, val title: String?, val sentAtMillis: Long)
 
 interface SendHistoryStore {
   fun getAll(): List<SentItem>
-  fun add(url: String)
+  fun add(url: String, title: String?)
+
+  /** Borra solo los elementos cuya URL está en [urls] — borrado uno por uno o de varios a la vez,
+   * sin tener que pasar por [clear]. */
+  fun remove(urls: Set<String>)
+
+  /** Atajo para "borrar todo" — sigue existiendo porque es más directo que seleccionar todos y
+   * borrar, no porque sea la única forma de borrar. */
   fun clear()
 }
 
@@ -23,25 +30,34 @@ class DefaultSendHistoryStore(context: Context) : SendHistoryStore {
       ?.mapNotNull(::parseItem)
       ?: emptyList()
 
-  override fun add(url: String) {
-    val newItem = SentItem(url, System.currentTimeMillis())
+  override fun add(url: String, title: String?) {
+    val newItem = SentItem(url, title, System.currentTimeMillis())
     val updated = (listOf(newItem) + getAll())
       .distinctBy { it.url }
       .take(MAX_ITEMS)
-    prefs.edit()
-      .putString(KEY_ITEMS, updated.joinToString(ITEM_SEPARATOR) { "${it.sentAtMillis}$FIELD_SEPARATOR${it.url}" })
-      .apply()
+    persist(updated)
+  }
+
+  override fun remove(urls: Set<String>) {
+    persist(getAll().filterNot { it.url in urls })
   }
 
   override fun clear() {
     prefs.edit().remove(KEY_ITEMS).apply()
   }
 
+  private fun persist(items: List<SentItem>) {
+    prefs.edit().putString(KEY_ITEMS, items.joinToString(ITEM_SEPARATOR, transform = ::serializeItem)).apply()
+  }
+
+  private fun serializeItem(item: SentItem): String =
+    "${item.sentAtMillis}$FIELD_SEPARATOR${item.title.orEmpty()}$FIELD_SEPARATOR${item.url}"
+
   private fun parseItem(raw: String): SentItem? {
-    val parts = raw.split(FIELD_SEPARATOR, limit = 2)
-    if (parts.size != 2) return null
+    val parts = raw.split(FIELD_SEPARATOR, limit = 3)
+    if (parts.size != 3) return null
     val millis = parts[0].toLongOrNull() ?: return null
-    return SentItem(url = parts[1], sentAtMillis = millis)
+    return SentItem(url = parts[2], title = parts[1].ifEmpty { null }, sentAtMillis = millis)
   }
 
   private companion object {

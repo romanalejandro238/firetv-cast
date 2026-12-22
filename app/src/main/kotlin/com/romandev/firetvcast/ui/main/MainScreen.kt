@@ -117,12 +117,7 @@ internal fun MainScreen(
         title = {
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.Tv, contentDescription = null)
-            // La cabecera dobla como estado de la tele seleccionada (ip o host), no solo el
-            // nombre de la app — ahorra la fila aparte que antes hacía solo eso.
-            Text(
-              text = tvHost ?: stringResource(R.string.app_name),
-              maxLines = 1,
-            )
+            Text(stringResource(R.string.app_name))
           }
         },
         actions = {
@@ -146,35 +141,74 @@ internal fun MainScreen(
       HelpDialog(onDismiss = { showHelp = false })
     }
 
-    // Column exterior: ocupa todo el ancho disponible y hace scroll si el contenido no cabe
-    // (pasó al agregar más tarjetas con el tiempo — sin esto, las de más abajo quedaban fuera de
-    // pantalla sin forma de llegar a ellas). Column interior: ancho tope + centrado, ver
+    // Column exterior: no hace scroll, solo apila el encabezado fijo (si hay tele conectada) y el
+    // contenido debajo. Column de scroll: ocupa el espacio restante y hace scroll si el contenido
+    // no cabe (pasó al agregar más tarjetas con el tiempo — sin esto, las de más abajo quedaban
+    // fuera de pantalla sin forma de llegar a ellas). Column interior: ancho tope + centrado, ver
     // [MAX_CONTENT_WIDTH].
-    Column(
-      modifier = Modifier
-        .padding(innerPadding)
-        .fillMaxSize()
-        .verticalScroll(rememberScrollState()),
-      horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+      if (tvHost != null) {
+        ConnectedTvHeader(tvHost = tvHost)
+      }
+
       Column(
         modifier = Modifier
-          .widthIn(max = MAX_CONTENT_WIDTH)
+          .weight(1f)
           .fillMaxWidth()
-          .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+          .verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        TvConnectionCard(
-          tvHost = tvHost,
-          discoveryState = discoveryState,
-          adbTestState = adbTestState,
-          onSearchTvClick = onSearchTvClick,
-          onTvSelected = onTvSelected,
-          onTestAdbClick = onTestAdbClick,
-        )
+        Column(
+          modifier = Modifier
+            .widthIn(max = MAX_CONTENT_WIDTH)
+            .fillMaxWidth()
+            .padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+          TvConnectionCard(
+            tvHost = tvHost,
+            discoveryState = discoveryState,
+            adbTestState = adbTestState,
+            onSearchTvClick = onSearchTvClick,
+            onTvSelected = onTvSelected,
+            onTestAdbClick = onTestAdbClick,
+          )
 
-        SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
+          SendContentCard(tvHost = tvHost, onSendContentClick = onSendContentClick)
+        }
       }
+    }
+  }
+}
+
+/**
+ * Encabezado fijo (no se va con el scroll) que solo aparece una vez que hay una tele
+ * seleccionada — con su propio fondo para resaltarlo del resto del contenido, distinto de la
+ * barra superior (que siempre muestra el nombre de la app, conectada o no).
+ */
+@Composable
+private fun ConnectedTvHeader(tvHost: String) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    color = MaterialTheme.colorScheme.secondaryContainer,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        Icons.Filled.Tv,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.size(20.dp),
+      )
+      Text(
+        text = tvHost,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        maxLines = 1,
+      )
     }
   }
 }
@@ -233,8 +267,8 @@ private fun SendContentCard(tvHost: String?, onSendContentClick: () -> Unit) {
 /**
  * Antes eran dos tarjetas separadas ("Tele" y "Conexión ADB"); se juntaron porque son un solo
  * flujo en la práctica (buscar → elegir → probar) y la pantalla ya se estaba llenando — ver
- * [MainScreen]. El estado de "qué tele está seleccionada" ya no se repite aquí: vive en la
- * cabecera (la barra superior), así que esta tarjeta solo tiene las acciones.
+ * [MainScreen]. El estado de "qué tele está seleccionada" ya no se repite aquí: vive en
+ * [ConnectedTvHeader], así que esta tarjeta solo tiene las acciones.
  */
 @Composable
 private fun TvConnectionCard(

@@ -21,6 +21,14 @@ android {
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
+  testOptions {
+    unitTests {
+      // Los tests de AdblockFilter/BrowserScreenViewModel construyen un android.webkit.WebResourceResponse
+      // real (tipo de retorno de la interfaz) — sin esto, el jar stub de Android lanza
+      // "Method ... not mocked" en vez de solo devolver un objeto vacío/default.
+      isReturnDefaultValues = true
+    }
+  }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17

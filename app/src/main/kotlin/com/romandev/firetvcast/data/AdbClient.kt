@@ -67,7 +67,19 @@ interface AdbClient {
    * aparte, antes de mandarlo — ver [YoutubeDurationResolver].
    */
   suspend fun getSmartTubePlaybackPosition(host: String, port: Int = 5555): Result<SmartTubePlaybackPosition?>
+
+  /**
+   * Ayuda a instalar la app receptora propia ([RECEIVER_PACKAGE]) en la tele, por si todavía no
+   * está publicada en la Amazon Appstore: si ya está instalada, no abre nada (solo lo reporta); si
+   * no, abre Downloader con [receiverApkUrl] cargada — mismo mecanismo ya confirmado en vivo con
+   * [launchYoutubeVideo] para SmartTube; si tampoco Downloader está instalada, abre su ficha en la
+   * Amazon Appstore.
+   */
+  suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int = 5555): Result<ReceiverInstallOutcome>
 }
+
+/** Resultado de [AdbClient.installReceiver]. */
+enum class ReceiverInstallOutcome { ALREADY_INSTALLED, OPENED_DOWNLOADER, OPENED_APPSTORE_FOR_DOWNLOADER }
 
 data class SmartTubePlaybackPosition(val positionMs: Long, val bufferedPositionMs: Long, val isPlaying: Boolean)
 
@@ -244,6 +256,20 @@ class DefaultAdbClient(context: Context) : AdbClient {
       }
     }
 
+  override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        Dadb.create(host, port, keyPair).use { dadb ->
+          val shellSafeApkUrl = receiverApkUrl.replace("'", "'\\''")
+          val response = dadb.shell(buildReceiverInstallCommand(shellSafeApkUrl))
+          check(response.exitCode == 0) {
+            "exitCode=${response.exitCode} output=${response.output.trim()}"
+          }
+          parseReceiverInstallOutcome(response.output)
+        }
+      }
+    }
+
   private fun parseSmartTubePlaybackPosition(dumpsysOutput: String): SmartTubePlaybackPosition? {
     val match = SMARTTUBE_SESSION_REGEX.find(dumpsysOutput) ?: return null
     val (state, position, buffered) = match.destructured
@@ -301,6 +327,30 @@ class DefaultAdbClient(context: Context) : AdbClient {
     output.contains("RESULT:SENT") -> YoutubeLaunchOutcome.SENT_TO_SMARTTUBE
     output.contains("RESULT:DOWNLOADER") -> YoutubeLaunchOutcome.OPENED_DOWNLOADER
     else -> YoutubeLaunchOutcome.OPENED_APPSTORE_FOR_DOWNLOADER
+  }
+
+  /**
+   * Si [RECEIVER_PACKAGE] ya está instalado, solo lo reporta (no hay nada que abrir — reinstalar
+   * encima para actualizar es un paso aparte que Roman decide hacer a propósito, no automático).
+   * Si no, mismo mecanismo que [buildYoutubeLaunchCommand]: Downloader con la URL del APK, o su
+   * ficha en la Amazon Appstore si Downloader tampoco está.
+   */
+  private fun buildReceiverInstallCommand(shellSafeApkUrl: String): String {
+    val openDownloaderArgs = "-a android.intent.action.VIEW -d 'downloader://$shellSafeApkUrl' -p $DOWNLOADER_PACKAGE"
+    val openAppstoreArgs = "-a android.intent.action.VIEW -d '$DOWNLOADER_APPSTORE_URL'"
+    return "if pm list packages $RECEIVER_PACKAGE | grep -q $RECEIVER_PACKAGE; then " +
+      "echo RESULT:ALREADY_INSTALLED; " +
+      "elif pm list packages $DOWNLOADER_PACKAGE | grep -q $DOWNLOADER_PACKAGE; then " +
+      "am start $openDownloaderArgs && echo RESULT:DOWNLOADER; " +
+      "else " +
+      "am start $openAppstoreArgs && echo RESULT:APPSTORE; " +
+      "fi"
+  }
+
+  private fun parseReceiverInstallOutcome(output: String): ReceiverInstallOutcome = when {
+    output.contains("RESULT:ALREADY_INSTALLED") -> ReceiverInstallOutcome.ALREADY_INSTALLED
+    output.contains("RESULT:DOWNLOADER") -> ReceiverInstallOutcome.OPENED_DOWNLOADER
+    else -> ReceiverInstallOutcome.OPENED_APPSTORE_FOR_DOWNLOADER
   }
 
   companion object {

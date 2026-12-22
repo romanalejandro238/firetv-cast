@@ -7,6 +7,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -55,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
@@ -357,12 +360,26 @@ private fun SendToTvButton(sendDetection: SendDetectionState, onClick: () -> Uni
         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
       }
     is SendDetectionState.Found ->
-      IconButton(onClick = onClick) {
-        Icon(
-          Icons.AutoMirrored.Filled.Send,
-          contentDescription = "Enviar esto a la tele — se encontró contenido",
-          tint = MaterialTheme.colorScheme.primary,
+      // Más vistoso que solo el ícono resaltado: una etiqueta encima y un fondo de color propio,
+      // para que sea obvio de un vistazo que SÍ hay algo listo para enviar — pedido por Roman tras
+      // probar en vivo que el ícono solo no se notaba lo suficiente.
+      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+          "¡Encontrado!",
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.primary,
         )
+        IconButton(
+          onClick = onClick,
+          modifier = Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+        ) {
+          Icon(
+            Icons.AutoMirrored.Filled.Send,
+            contentDescription = "Enviar esto a la tele — se encontró contenido",
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+        }
       }
     SendDetectionState.Idle, SendDetectionState.NotFound ->
       IconButton(onClick = {}, enabled = false) {
@@ -454,6 +471,13 @@ private fun BrowserWebView(
             val finalUrl = url ?: view.url.orEmpty()
             onNavStateChanged(view.canGoBack(), view.canGoForward())
             onUrlChanged(finalUrl)
+            // Antes solo doUpdateVisitedHistory actualizaba esto — si una navegación normal (un
+            // link cualquiera) no disparaba ese callback por algún motivo, la URL mostrada en la
+            // barra de direcciones (onUrlChanged, arriba) podía quedar desincronizada de la URL
+            // que el resto de la pantalla (detección de video, "enviar esto a la tele") usa
+            // internamente — visto en vivo: la barra se quedó en una búsqueda de Google mientras
+            // la detección ya operaba sobre la página de destino real.
+            onTabUrlChanged(id, finalUrl)
             onPageVisited(id, finalUrl, view.title)
           }
 

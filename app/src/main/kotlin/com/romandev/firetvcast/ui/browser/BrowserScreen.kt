@@ -399,6 +399,16 @@ private fun BrowserWebView(
   AndroidView(
     modifier = modifier,
     factory = { context ->
+      val isDebuggable =
+        (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+      if (isDebuggable) {
+        // Permite inspeccionar el WebView en vivo desde chrome://inspect en una PC conectada por
+        // USB (con depuración USB del teléfono activada) — única forma práctica de ver el DOM/CSS
+        // real que carga un sitio como YouTube en vez de adivinar a partir de capturas de
+        // pantalla. Chequeo directo de FLAG_DEBUGGABLE (no BuildConfig.DEBUG): el módulo tiene
+        // buildConfig = false, y no vale la pena activarlo solo para esto.
+        WebView.setWebContentsDebuggingEnabled(true)
+      }
       WebView(context).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -411,6 +421,12 @@ private fun BrowserWebView(
         settings.displayZoomControls = false
         settings.mediaPlaybackRequiresUserGesture = false
         settings.userAgentString = BROWSER_USER_AGENT
+        // Sin esto, WebView hereda el tamaño de letra del sistema (en MIUI suele venir más
+        // grande que el default de Android) y lo aplica *encima* del tamaño que la página ya
+        // calculó para su propio layout responsive — el texto queda más grande de lo que el
+        // diseño de la página esperaba y se corta/encima dentro de contenedores de ancho fijo
+        // (visto en vivo: títulos truncados a 1-2 letras en resultados de búsqueda de YouTube).
+        settings.textZoom = 100
         webViewRef.value = this
         webChromeClient = object : WebChromeClient() {
           override fun onProgressChanged(view: WebView, newProgress: Int) {

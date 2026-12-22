@@ -67,6 +67,7 @@ import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.DefaultTvHostStore
 import com.romandev.firetvcast.data.GitHubSmartTubeReleaseResolver
 import com.romandev.firetvcast.data.HtmlPageTitleResolver
+import com.romandev.firetvcast.data.DefaultPlaybackCheckpointStore
 import com.romandev.firetvcast.data.HtmlYoutubeDurationResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
@@ -91,6 +92,7 @@ fun SendScreen(
         GitHubSmartTubeReleaseResolver(),
         HtmlYoutubeDurationResolver(),
         HtmlPageTitleResolver(),
+        DefaultPlaybackCheckpointStore(context),
       )
     }
   },
@@ -554,6 +556,7 @@ private fun StateMessage(
 ) {
   when (state) {
     SendState.Idle -> Unit
+    SendState.CheckingResumableSession -> InfoRow("Comprobando si ya hay algo reproduciéndose en la tele...")
     SendState.CheckingYoutubeApp -> InfoRow("Buscando SmartTube en la tele...")
     is SendState.YoutubeSuccess ->
       Card(

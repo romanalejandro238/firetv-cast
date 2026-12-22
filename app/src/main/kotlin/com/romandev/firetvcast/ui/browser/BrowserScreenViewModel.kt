@@ -10,6 +10,7 @@ import com.romandev.firetvcast.data.BrowserTabsStore
 import com.romandev.firetvcast.data.PersistedTab
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.UrlResolver
+import com.romandev.firetvcast.data.isYoutubeUrl
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -136,15 +137,27 @@ class BrowserScreenViewModel(
   /** Se llama cuando el usuario lleva unos segundos sin cambiar de página (ver `LaunchedEffect`
    * con `delay` en `BrowserScreen`) — vuelve a correr la misma detección de contenido que ya usa
    * `SendScreen` ([UrlResolver.resolve]), para que el botón de enviar refleje si de verdad hay
-   * algo que mandar en vez de parecer que cualquier página sirve. */
+   * algo que mandar en vez de parecer que cualquier página sirve.
+   *
+   * Un enlace de YouTube se detecta aparte, sin llamar a [UrlResolver.resolve]: YouTube no expone
+   * un archivo directo sniffeable, así que ese resolver siempre termina en `Failed` para una
+   * página suya — dejando el botón deshabilitado pese a que sí hay contenido que mandar (bug real
+   * encontrado por Roman en vivo: el navegador encontraba el video pero no detectaba nada que
+   * enviar). [isYoutubeUrl] es la misma función que usa [SendScreenViewModel][com.romandev
+   * .firetvcast.ui.send.SendScreenViewModel] para decidir lo mismo del otro lado. */
   fun onDwellElapsed(url: String) {
     if (url.isBlank()) return
     detectionJob?.cancel()
+    if (isYoutubeUrl(url)) {
+      _sendDetection.value = SendDetectionState.Found(ResolveOutcome.Youtube(url))
+      return
+    }
     _sendDetection.value = SendDetectionState.Checking
     detectionJob = viewModelScope.launch {
       _sendDetection.value = when (val outcome = urlResolver.resolve(url)) {
         is ResolveOutcome.Resolved, is ResolveOutcome.Servers -> SendDetectionState.Found(outcome)
         is ResolveOutcome.Failed -> SendDetectionState.NotFound
+        is ResolveOutcome.Youtube -> SendDetectionState.Found(outcome) // urlResolver no construye esto; ver arriba
       }
     }
   }

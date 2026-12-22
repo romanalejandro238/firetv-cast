@@ -4,6 +4,8 @@ import com.romandev.firetvcast.data.AdblockFilter
 import com.romandev.firetvcast.data.BrowserHistoryStore
 import com.romandev.firetvcast.data.BrowserTabsStore
 import com.romandev.firetvcast.data.PersistedTab
+import com.romandev.firetvcast.data.ResolveOutcome
+import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.VisitedPage
 import junit.framework.TestCase.assertEquals
 import junit.framework.TestCase.assertNull
@@ -131,11 +133,47 @@ class BrowserScreenViewModelTest {
     assertNull(viewModel.interceptRequest("https://content.example.com/video.mp4"))
   }
 
+  @Test
+  fun onDwellElapsed_whenResolverFindsContent_reportsFound() = runTest {
+    val viewModel = buildViewModel(urlResolver = FakeUrlResolver(ResolveOutcome.Resolved("https://cdn.example/video.mp4")))
+
+    viewModel.onDwellElapsed("https://example.com/video-page")
+
+    assertTrue(viewModel.sendDetection.value is SendDetectionState.Found)
+  }
+
+  @Test
+  fun onDwellElapsed_whenResolverFindsNothing_reportsNotFound() = runTest {
+    val viewModel = buildViewModel(urlResolver = FakeUrlResolver(ResolveOutcome.Failed(RuntimeException("sin contenido"))))
+
+    viewModel.onDwellElapsed("https://example.com/not-a-video")
+
+    assertEquals(SendDetectionState.NotFound, viewModel.sendDetection.value)
+  }
+
+  @Test
+  fun onUrlChanged_resetsDetectionBackToIdle() = runTest {
+    val viewModel = buildViewModel(urlResolver = FakeUrlResolver(ResolveOutcome.Resolved("https://cdn.example/video.mp4")))
+    val tabId = viewModel.activeTabId.value!!
+    viewModel.onDwellElapsed("https://example.com/video-page")
+    assertTrue(viewModel.sendDetection.value is SendDetectionState.Found)
+
+    viewModel.onUrlChanged(tabId, "https://example.com/other-page")
+
+    assertEquals(SendDetectionState.Idle, viewModel.sendDetection.value)
+  }
+
   private fun buildViewModel(
     historyStore: BrowserHistoryStore = FakeBrowserHistoryStore(),
     tabsStore: BrowserTabsStore = FakeBrowserTabsStore(),
     adblockFilter: AdblockFilter = FakeAdblockFilter(),
-  ) = BrowserScreenViewModel(historyStore, tabsStore, adblockFilter)
+    urlResolver: UrlResolver = FakeUrlResolver(ResolveOutcome.Failed(RuntimeException("sin configurar"))),
+  ) = BrowserScreenViewModel(historyStore, tabsStore, adblockFilter, urlResolver)
+}
+
+private class FakeUrlResolver(private val outcome: ResolveOutcome) : UrlResolver {
+  override suspend fun resolve(pageUrl: String): ResolveOutcome = outcome
+  override suspend fun resolveServer(serverUrl: String): ResolveOutcome = outcome
 }
 
 private class FakeBrowserHistoryStore : BrowserHistoryStore {

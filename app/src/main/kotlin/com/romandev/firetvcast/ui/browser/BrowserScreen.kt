@@ -30,9 +30,11 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,7 +66,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.romandev.firetvcast.data.DefaultAdblockFilter
 import com.romandev.firetvcast.data.DefaultBrowserHistoryStore
 import com.romandev.firetvcast.data.DefaultBrowserTabsStore
+import com.romandev.firetvcast.data.WebViewUrlResolver
 import com.romandev.firetvcast.ui.theme.FireTVCastTheme
+import kotlinx.coroutines.delay
 
 @Composable
 fun BrowserScreen(
@@ -80,6 +84,7 @@ fun BrowserScreen(
         DefaultBrowserHistoryStore(context),
         DefaultBrowserTabsStore(context),
         DefaultAdblockFilter(context),
+        WebViewUrlResolver(context),
       )
     }
   },
@@ -87,6 +92,7 @@ fun BrowserScreen(
   val tabs by viewModel.tabs.collectAsStateWithLifecycle()
   val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
   val adblockEnabled by viewModel.adblockEnabled.collectAsStateWithLifecycle()
+  val sendDetection by viewModel.sendDetection.collectAsStateWithLifecycle()
 
   LaunchedEffect(openUrl) {
     if (!openUrl.isNullOrBlank()) viewModel.openInNewTab(openUrl)
@@ -98,6 +104,7 @@ fun BrowserScreen(
     tabs = tabs,
     activeTab = activeTab,
     adblockEnabled = adblockEnabled,
+    sendDetection = sendDetection,
     onBack = onBack,
     onSendToTv = { onSendToTv(activeTab.url) },
     onOpenHistory = onOpenHistory,
@@ -107,7 +114,9 @@ fun BrowserScreen(
     onCloseTab = viewModel::closeTab,
     onToggleAdblock = viewModel::toggleAdblock,
     onPageVisited = viewModel::onPageVisited,
+    onTabUrlChanged = viewModel::onUrlChanged,
     onTitleChanged = viewModel::onTitleChanged,
+    onDwellElapsed = viewModel::onDwellElapsed,
     interceptRequest = viewModel::interceptRequest,
     saveNavigationState = viewModel::saveNavigationState,
     navigationStateFor = viewModel::navigationStateFor,
@@ -121,6 +130,7 @@ internal fun BrowserScreen(
   tabs: List<BrowserTab>,
   activeTab: BrowserTab,
   adblockEnabled: Boolean = true,
+  sendDetection: SendDetectionState = SendDetectionState.Idle,
   onBack: () -> Unit = {},
   onSendToTv: () -> Unit = {},
   onOpenHistory: () -> Unit = {},
@@ -130,7 +140,9 @@ internal fun BrowserScreen(
   onCloseTab: (Long) -> Unit = {},
   onToggleAdblock: () -> Unit = {},
   onPageVisited: (Long, String, String?) -> Unit = { _, _, _ -> },
+  onTabUrlChanged: (Long, String) -> Unit = { _, _ -> },
   onTitleChanged: (Long, String?) -> Unit = { _, _ -> },
+  onDwellElapsed: (String) -> Unit = {},
   interceptRequest: (String) -> WebResourceResponse? = { null },
   saveNavigationState: (Long, Bundle) -> Unit = { _, _ -> },
   navigationStateFor: (Long) -> Bundle? = { null },
@@ -143,6 +155,14 @@ internal fun BrowserScreen(
   var showMenu by remember { mutableStateOf(false) }
   val webViewRef = remember { mutableStateOf<WebView?>(null) }
   val focusManager = LocalFocusManager.current
+
+  // Espera a que el usuario se quede unos segundos en la misma página (sin cambiar de pestaña ni
+  // de URL) antes de volver a correr la detección — evita relanzarla en cada letra tecleada o en
+  // cada redirección intermedia de la carga.
+  LaunchedEffect(activeTab.id, activeTab.url) {
+    delay(DWELL_BEFORE_DETECTION_MS)
+    onDwellElapsed(activeTab.url)
+  }
 
   val incognitoColor = MaterialTheme.colorScheme.tertiaryContainer
   val incognitoContentColor = MaterialTheme.colorScheme.onTertiaryContainer
@@ -176,28 +196,6 @@ internal fun BrowserScreen(
           IconButton(onClick = onOpenHistory) {
             Icon(Icons.Filled.History, contentDescription = "Historial de navegación")
           }
-          Box {
-            IconButton(onClick = { showMenu = true }) {
-              Icon(Icons.Filled.MoreVert, contentDescription = "Más opciones")
-            }
-            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-              DropdownMenuItem(
-                text = { Text("Nueva pestaña") },
-                leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                onClick = { showMenu = false; onNewTab() },
-              )
-              DropdownMenuItem(
-                text = { Text("Nueva pestaña de incógnito") },
-                leadingIcon = { Icon(Icons.Filled.VisibilityOff, contentDescription = null) },
-                onClick = { showMenu = false; onNewIncognitoTab() },
-              )
-              DropdownMenuItem(
-                text = { Text(if (adblockEnabled) "Adblock: activado" else "Adblock: desactivado") },
-                leadingIcon = { Icon(Icons.Filled.Block, contentDescription = null) },
-                onClick = { showMenu = false; onToggleAdblock() },
-              )
-            }
-          }
         },
         colors = TopAppBarDefaults.topAppBarColors(
           containerColor = barColor,
@@ -218,15 +216,6 @@ internal fun BrowserScreen(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
       ) {
-        IconButton(enabled = canGoBack, onClick = { webViewRef.value?.goBack() }) {
-          Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás")
-        }
-        IconButton(enabled = canGoForward, onClick = { webViewRef.value?.goForward() }) {
-          Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Adelante")
-        }
-        IconButton(onClick = { webViewRef.value?.reload() }) {
-          Icon(Icons.Filled.Refresh, contentDescription = "Recargar")
-        }
         OutlinedTextField(
           value = addressText,
           onValueChange = { addressText = it },
@@ -238,8 +227,46 @@ internal fun BrowserScreen(
             webViewRef.value?.loadUrl(normalizeAddress(addressText))
           }),
         )
-        IconButton(onClick = onSendToTv, enabled = activeTab.url.isNotBlank()) {
-          Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar esto a la tele")
+        SendToTvButton(sendDetection = sendDetection, onClick = onSendToTv)
+        Box {
+          IconButton(onClick = { showMenu = true }) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "Más opciones")
+          }
+          DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+            DropdownMenuItem(
+              text = { Text("Atrás") },
+              leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) },
+              enabled = canGoBack,
+              onClick = { showMenu = false; webViewRef.value?.goBack() },
+            )
+            DropdownMenuItem(
+              text = { Text("Adelante") },
+              leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null) },
+              enabled = canGoForward,
+              onClick = { showMenu = false; webViewRef.value?.goForward() },
+            )
+            DropdownMenuItem(
+              text = { Text("Recargar") },
+              leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+              onClick = { showMenu = false; webViewRef.value?.reload() },
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+              text = { Text("Nueva pestaña") },
+              leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
+              onClick = { showMenu = false; onNewTab() },
+            )
+            DropdownMenuItem(
+              text = { Text("Nueva pestaña de incógnito") },
+              leadingIcon = { Icon(Icons.Filled.VisibilityOff, contentDescription = null) },
+              onClick = { showMenu = false; onNewIncognitoTab() },
+            )
+            DropdownMenuItem(
+              text = { Text(if (adblockEnabled) "Adblock: activado" else "Adblock: desactivado") },
+              leadingIcon = { Icon(Icons.Filled.Block, contentDescription = null) },
+              onClick = { showMenu = false; onToggleAdblock() },
+            )
+          }
         }
       }
 
@@ -254,6 +281,7 @@ internal fun BrowserScreen(
         tab = activeTab,
         interceptRequest = interceptRequest,
         onPageVisited = onPageVisited,
+        onTabUrlChanged = onTabUrlChanged,
         onTitleChanged = onTitleChanged,
         onProgressChanged = { loadProgress = it },
         onNavStateChanged = { back, forward -> canGoBack = back; canGoForward = forward },
@@ -309,6 +337,39 @@ private fun TabStrip(
 }
 
 /**
+ * Botón de "Enviar esto a la tele" que refleja [sendDetection] en vez de parecer que cualquier
+ * página se puede mandar: deshabilitado y atenuado mientras no se ha encontrado nada o se
+ * confirmó que no hay nada que mandar, un spinner mientras se está revisando, y solo se habilita
+ * (con el ícono resaltado) cuando [UrlResolver][com.romandev.firetvcast.data.UrlResolver] — el
+ * mismo que ya usa `SendScreen` — encontró contenido de verdad.
+ */
+@Composable
+private fun SendToTvButton(sendDetection: SendDetectionState, onClick: () -> Unit) {
+  when (sendDetection) {
+    is SendDetectionState.Checking ->
+      IconButton(onClick = {}, enabled = false) {
+        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+      }
+    is SendDetectionState.Found ->
+      IconButton(onClick = onClick) {
+        Icon(
+          Icons.AutoMirrored.Filled.Send,
+          contentDescription = "Enviar esto a la tele — se encontró contenido",
+          tint = MaterialTheme.colorScheme.primary,
+        )
+      }
+    SendDetectionState.Idle, SendDetectionState.NotFound ->
+      IconButton(onClick = {}, enabled = false) {
+        Icon(
+          Icons.AutoMirrored.Filled.Send,
+          contentDescription = "No se detectó contenido para enviar en esta página",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+        )
+      }
+  }
+}
+
+/**
  * Un único `WebView` reciclado para todas las pestañas (decisión de arquitectura acordada con
  * Roman: más liviano en RAM que una instancia por pestaña). Al cambiar de pestaña activa
  * ([tab] cambia de id), guarda el `Bundle` de navegación de la que se deja
@@ -321,6 +382,7 @@ private fun BrowserWebView(
   tab: BrowserTab,
   interceptRequest: (String) -> WebResourceResponse?,
   onPageVisited: (Long, String, String?) -> Unit,
+  onTabUrlChanged: (Long, String) -> Unit,
   onTitleChanged: (Long, String?) -> Unit,
   onProgressChanged: (Int) -> Unit,
   onNavStateChanged: (Boolean, Boolean) -> Unit,
@@ -340,6 +402,15 @@ private fun BrowserWebView(
       WebView(context).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        // Sin esto, muchos sitios se renderizan como si fuera escritorio (viewport ancho fijo) y
+        // no se ajustan a la pantalla del teléfono.
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.userAgentString = BROWSER_USER_AGENT
         webViewRef.value = this
         webChromeClient = object : WebChromeClient() {
           override fun onProgressChanged(view: WebView, newProgress: Int) {
@@ -362,6 +433,19 @@ private fun BrowserWebView(
             onNavStateChanged(view.canGoBack(), view.canGoForward())
             onUrlChanged(finalUrl)
             onPageVisited(id, finalUrl, view.title)
+          }
+
+          // Se dispara también cuando el sitio cambia su propia URL sin recargar la página
+          // (history.pushState/replaceState) — el caso de YouTube al moverse de la portada a un
+          // video: sin esto, la barra de direcciones y "Enviar esto a la tele" se quedaban con la
+          // URL de la primera carga completa.
+          override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            val id = loadedTabId.value ?: return
+            val finalUrl = url ?: view.url ?: return
+            if (finalUrl.isBlank()) return
+            onNavStateChanged(view.canGoBack(), view.canGoForward())
+            onUrlChanged(finalUrl)
+            onTabUrlChanged(id, finalUrl)
           }
         }
       }
@@ -396,6 +480,14 @@ private fun normalizeAddress(input: String): String {
 }
 
 private const val MAX_TAB_LABEL_CHARS = 16
+private const val DWELL_BEFORE_DETECTION_MS = 2_500L
+
+// Mismo user-agent de Chrome móvil que ya usa `WebViewUrlResolver` para sus peticiones de sondeo
+// (probado en vivo contra sitios reales) — el user-agent por defecto de Android WebView incluye
+// la marca "; wv" que varios servicios de Google detectan para servir una UI reducida (ej. el
+// buscador de YouTube sin autocompletado).
+private const val BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
 @Preview(showBackground = true, showSystemUi = true)
 @Composable

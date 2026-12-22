@@ -66,6 +66,7 @@ import com.romandev.firetvcast.data.DefaultMediaProxyController
 import com.romandev.firetvcast.data.DefaultSendHistoryStore
 import com.romandev.firetvcast.data.DefaultTvHostStore
 import com.romandev.firetvcast.data.GitHubSmartTubeReleaseResolver
+import com.romandev.firetvcast.data.HtmlPageTitleResolver
 import com.romandev.firetvcast.data.HtmlYoutubeDurationResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
@@ -89,6 +90,7 @@ fun SendScreen(
         DefaultMediaProxyController(context),
         GitHubSmartTubeReleaseResolver(),
         HtmlYoutubeDurationResolver(),
+        HtmlPageTitleResolver(),
       )
     }
   },

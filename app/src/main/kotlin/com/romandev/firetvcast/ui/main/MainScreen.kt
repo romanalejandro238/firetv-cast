@@ -12,6 +12,7 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.GetApp
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -87,6 +88,7 @@ fun MainScreen(
     onTestAdbClick = viewModel::testAdbConnection,
     onSendContentClick = { onItemClick(SendRoute()) },
     onHistoryClick = { onItemClick(com.romandev.firetvcast.History) },
+    onBrowserClick = { onItemClick(com.romandev.firetvcast.Browser()) },
     onInstallReceiverClick = viewModel::installReceiver,
     modifier = modifier,
   )
@@ -104,6 +106,7 @@ internal fun MainScreen(
   onTestAdbClick: () -> Unit = {},
   onSendContentClick: () -> Unit = {},
   onHistoryClick: () -> Unit = {},
+  onBrowserClick: () -> Unit = {},
   onInstallReceiverClick: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
@@ -167,6 +170,8 @@ internal fun MainScreen(
         receiverInstallState = receiverInstallState,
         onInstallReceiverClick = onInstallReceiverClick,
       )
+
+      BrowserEntryCard(onBrowserClick = onBrowserClick)
     }
   }
 }
@@ -283,6 +288,27 @@ private fun ReceiverInstallCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun BrowserEntryCard(onBrowserClick: () -> Unit) {
+  Card(modifier = Modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      SectionHeader(Icons.Filled.Language, "Navegador")
+      Text(
+        text = "Navega la web con pestañas, historial, incógnito y adblock — y manda cualquier " +
+          "video que encuentres directo a la tele.",
+        style = MaterialTheme.typography.bodyMedium,
+      )
+      OutlinedButton(onClick = onBrowserClick) {
+        Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+        Text("  Abrir navegador")
       }
     }
   }

@@ -388,6 +388,56 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun init_withTvSelectedAndReceiverAlreadyPlaying_showsResumedRemoteControl() = sendScreenTest {
+    // Cerrar y reabrir la app sin haber enviado nada en esta pantalla, pero con un video ya
+    // reproduciendose en el receptor propio desde un envio anterior: al entrar a Enviar, debe
+    // caer directo en el control remoto en vez del formulario.
+    val adbClient = FakeAdbClient(
+      playbackStatusResult = Result.success(
+        PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      ),
+    )
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    assertEquals(SendState.Success(mediaUrl = "", resumed = true), viewModel.state.value)
+    assertEquals(
+      PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      viewModel.playbackStatus.value,
+    )
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_showsResumedYoutubeRemoteControl() = sendScreenTest {
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 15_000L, bufferedPositionMs = 20_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    assertEquals(
+      SendState.YoutubeSuccess(videoUrl = "", durationAvailable = false, resumed = true),
+      viewModel.state.value,
+    )
+    assertEquals(15_000L, viewModel.playbackStatus.value?.positionMs)
+  }
+
+  @Test
+  fun init_withTvSelectedButNothingPlaying_staysIdle() = sendScreenTest {
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"))
+    assertEquals(SendState.Idle, viewModel.state.value)
+  }
+
+  @Test
+  fun init_withNoTvSelected_doesNotCheckAndStaysIdle() = sendScreenTest {
+    val adbClient = FakeAdbClient(
+      playbackStatusResult = Result.success(
+        PlaybackStatus(positionMs = 1_000L, durationMs = 2_000L, isPlaying = true, bufferedPositionMs = 1_000L),
+      ),
+    )
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore(null), adbClient = adbClient)
+    assertEquals(SendState.Idle, viewModel.state.value)
+  }
+
+  @Test
   fun send_youtubeUrl_noActiveSmartTubeSession_playbackStatusStaysNull() = sendScreenTest {
     val viewModel = buildViewModel(
       tvHostStore = FakeTvHostStore("192.168.1.3"),
@@ -503,6 +553,7 @@ private class FakeAdbClient(
   private val result: Result<Unit> = Result.success(Unit),
   private val youtubeLaunchResult: Result<YoutubeLaunchOutcome> = Result.success(YoutubeLaunchOutcome.SENT_TO_SMARTTUBE),
   private val smartTubePlaybackPositionResult: Result<SmartTubePlaybackPosition?> = Result.success(null),
+  private val playbackStatusResult: Result<PlaybackStatus?> = Result.success(null),
 ) : AdbClient {
   var lastSmartTubeApkUrl: String? = null
     private set
@@ -543,7 +594,7 @@ private class FakeAdbClient(
   }
 
   override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
-    Result.success(null)
+    playbackStatusResult
 
   override suspend fun sendMediaKeyEvent(host: String, keycode: MediaKeyCode, port: Int): Result<Unit> {
     lastMediaKeyCode = keycode

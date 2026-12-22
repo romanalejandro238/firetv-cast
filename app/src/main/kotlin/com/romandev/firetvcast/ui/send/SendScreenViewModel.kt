@@ -81,6 +81,44 @@ class SendScreenViewModel(
    * video enviado con éxito (ver [startStatusPolling]); null si todavía no hay nada que mostrar. */
   val playbackStatus: StateFlow<PlaybackStatus?> = _playbackStatus.asStateFlow()
 
+  init {
+    tvHostStore.get()?.let(::checkAlreadyPlaying)
+  }
+
+  /**
+   * Al entrar a esta pantalla (ej. tras cerrar y reabrir la app) puede que ya haya algo
+   * reproduciéndose en la tele de un envío anterior, en vez de que el usuario vaya a enviar algo
+   * nuevo — se revisa antes de mostrar el formulario, para caer directo en el control remoto. Se
+   * consulta primero el receptor propio (`getPlaybackStatus`, no-op si no tiene nada cargado) y,
+   * si no hay nada ahí, SmartTube (`getSmartTubePlaybackPosition`); ninguna de las dos reporta
+   * error si simplemente no hay nada reproduciéndose, solo `null`.
+   *
+   * No se pisa un envío que ya esté en curso: si para cuando esta consulta (async) termina
+   * [send] ya cambió el estado (ej. por un enlace compartido en [initialUrl]), se descarta el
+   * resultado en vez de sobreescribirlo.
+   */
+  private fun checkAlreadyPlaying(host: String) {
+    viewModelScope.launch {
+      val receiverStatus = adbClient.getPlaybackStatus(host).getOrNull()
+      if (receiverStatus != null) {
+        if (_state.value != SendState.Idle) return@launch
+        controllingSmartTube = false
+        _playbackStatus.value = receiverStatus
+        _state.value = SendState.Success(mediaUrl = "", resumed = true)
+        startStatusPolling(host)
+        return@launch
+      }
+      val smartTubePosition = adbClient.getSmartTubePlaybackPosition(host).getOrNull()
+      if (smartTubePosition != null) {
+        if (_state.value != SendState.Idle) return@launch
+        controllingSmartTube = true
+        smartTubeDurationMs = null
+        _state.value = SendState.YoutubeSuccess(videoUrl = "", durationAvailable = false, resumed = true)
+        startSmartTubeStatusPolling(host)
+      }
+    }
+  }
+
   fun send(url: String) {
     val trimmedUrl = url.trim()
     val host = tvHostStore.get()
@@ -406,7 +444,11 @@ sealed interface SendState {
   object Resolving : SendState
   data class TryingServer(val server: ServerOption) : SendState
   data class Sending(val mediaUrl: String) : SendState
-  data class Success(val mediaUrl: String) : SendState
+
+  /** [resumed]: true cuando no se acaba de enviar nada en esta pantalla, sino que se detectó algo
+   * ya en reproducción al entrar (ver [SendScreenViewModel.checkAlreadyPlaying]) — cambia el texto
+   * mostrado, no el control remoto en sí. */
+  data class Success(val mediaUrl: String, val resumed: Boolean = false) : SendState
   object NoTvSelected : SendState
   object InvalidUrl : SendState
   data class ChooseServer(val servers: List<ServerOption>, val failedServerUrls: Set<String>) : SendState
@@ -417,8 +459,11 @@ sealed interface SendState {
 
   /** El enlace de YouTube se mandó a SmartTube. [durationAvailable]: si se pudo calcular la
    * duración real del video (ver [YoutubeDurationResolver]) para la barra de progreso completa;
-   * si no, solo se muestra el tiempo transcurrido, sin duración ni barra llenándose. */
-  data class YoutubeSuccess(val videoUrl: String, val durationAvailable: Boolean) : SendState
+   * si no, solo se muestra el tiempo transcurrido, sin duración ni barra llenándose. [resumed]:
+   * igual que en [Success], true si se detectó ya en reproducción al entrar en vez de acabarse de
+   * enviar. */
+  data class YoutubeSuccess(val videoUrl: String, val durationAvailable: Boolean, val resumed: Boolean = false) :
+    SendState
 
   /** SmartTube no está instalada. [apkUrl] es la liga del APK ya resuelta (ver
    * [SmartTubeReleaseResolver]), por si Roman la tiene que pegar a mano. [downloaderOpened] dice

@@ -564,7 +564,11 @@ private fun StateMessage(
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             Text(
-              text = "Video de YouTube enviado a SmartTube. Revisa la tele.",
+              text = if (state.resumed) {
+                "Ya tienes un video de YouTube en reproducción en SmartTube."
+              } else {
+                "Video de YouTube enviado a SmartTube. Revisa la tele."
+              },
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -653,7 +657,11 @@ private fun StateMessage(
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             Text(
-              text = "Video enviado. Revisa la tele — debería abrirse en su reproductor.",
+              text = if (state.resumed) {
+                "Ya tienes un video en reproducción en la tele."
+              } else {
+                "Video enviado. Revisa la tele — debería abrirse en su reproductor."
+              },
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.primary,
             )

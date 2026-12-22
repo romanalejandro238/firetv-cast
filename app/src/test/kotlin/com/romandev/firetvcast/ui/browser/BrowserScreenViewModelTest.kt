@@ -152,6 +152,23 @@ class BrowserScreenViewModelTest {
   }
 
   @Test
+  fun onDwellElapsed_withYoutubeUrl_reportsFoundWithoutCallingResolver() = runTest {
+    // UrlResolver no expone un archivo directo sniffeable para YouTube: si onDwellElapsed lo
+    // llamara para esta URL, terminaría en Failed/NotFound pese a que sí hay contenido que mandar
+    // - bug real encontrado por Roman en vivo. FakeUrlResolver cuenta sus llamadas para probar que
+    // el atajo de isYoutubeUrl de verdad evita invocarlo, no solo que el resultado final coincida.
+    val resolver = FakeUrlResolver(ResolveOutcome.Failed(RuntimeException("no debería llamarse")))
+    val viewModel = buildViewModel(urlResolver = resolver)
+
+    viewModel.onDwellElapsed("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    val state = viewModel.sendDetection.value
+    check(state is SendDetectionState.Found)
+    assertEquals(ResolveOutcome.Youtube("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), state.outcome)
+    assertEquals(0, resolver.resolveCallCount)
+  }
+
+  @Test
   fun onUrlChanged_resetsDetectionBackToIdle() = runTest {
     val viewModel = buildViewModel(urlResolver = FakeUrlResolver(ResolveOutcome.Resolved("https://cdn.example/video.mp4")))
     val tabId = viewModel.activeTabId.value!!
@@ -172,7 +189,12 @@ class BrowserScreenViewModelTest {
 }
 
 private class FakeUrlResolver(private val outcome: ResolveOutcome) : UrlResolver {
-  override suspend fun resolve(pageUrl: String): ResolveOutcome = outcome
+  var resolveCallCount = 0
+    private set
+  override suspend fun resolve(pageUrl: String): ResolveOutcome {
+    resolveCallCount++
+    return outcome
+  }
   override suspend fun resolveServer(serverUrl: String): ResolveOutcome = outcome
 }
 

@@ -8,9 +8,11 @@ import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
 import com.romandev.firetvcast.data.SentItem
 import com.romandev.firetvcast.data.ServerOption
+import com.romandev.firetvcast.data.SmartTubePlaybackPosition
 import com.romandev.firetvcast.data.SmartTubeReleaseResolver
 import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
+import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.Dispatchers
@@ -260,7 +262,10 @@ class SendScreenViewModelTest {
       urlResolver = resolver,
     )
     viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-    assertEquals(SendState.YoutubeSuccess("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), viewModel.state.value)
+    assertEquals(
+      SendState.YoutubeSuccess("https://www.youtube.com/watch?v=dQw4w9WgXcQ", durationAvailable = true),
+      viewModel.state.value,
+    )
     assertEquals(false, resolver.resolveWasCalled)
   }
 
@@ -319,6 +324,57 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun send_youtubeUrl_durationResolutionFails_marksDurationUnavailableInsteadOfFailing() = sendScreenTest {
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = null),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(
+      SendState.YoutubeSuccess("https://www.youtube.com/watch?v=dQw4w9WgXcQ", durationAvailable = false),
+      viewModel.state.value,
+    )
+  }
+
+  @Test
+  fun send_youtubeUrl_playbackStatus_combinesPolledPositionWithResolvedDuration() = sendScreenTest {
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 15_000L, bufferedPositionMs = 20_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(
+      PlaybackStatus(positionMs = 15_000L, durationMs = 213_000L, isPlaying = true, bufferedPositionMs = 20_000L),
+      viewModel.playbackStatus.value,
+    )
+  }
+
+  @Test
+  fun send_youtubeUrl_noActiveSmartTubeSession_playbackStatusStaysNull() = sendScreenTest {
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = FakeAdbClient(smartTubePlaybackPositionResult = Result.success(null)),
+    )
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assertEquals(null, viewModel.playbackStatus.value)
+  }
+
+  @Test
+  fun seekToFraction_afterYoutubeSuccess_doesNothing() = sendScreenTest {
+    val adbClient = FakeAdbClient()
+    val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    viewModel.seekToFraction(0.5f)
+    assertEquals(false, adbClient.seekToCalled)
+  }
+
+  @Test
   fun togglePlayPause_afterYoutubeSuccess_sendsStandardMediaKey() = sendScreenTest {
     val adbClient = FakeAdbClient()
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
@@ -360,6 +416,7 @@ class SendScreenViewModelTest {
     historyStore: SendHistoryStore = FakeSendHistoryStore(),
     mediaProxyController: MediaProxyController = FakeMediaProxyController(),
     smartTubeReleaseResolver: SmartTubeReleaseResolver = FakeSmartTubeReleaseResolver(),
+    youtubeDurationResolver: YoutubeDurationResolver = FakeYoutubeDurationResolver(),
   ) = SendScreenViewModel(
     urlResolver,
     adbClient,
@@ -367,6 +424,7 @@ class SendScreenViewModelTest {
     historyStore,
     mediaProxyController,
     smartTubeReleaseResolver,
+    youtubeDurationResolver,
   ).also { createdViewModels += it }
 }
 
@@ -403,6 +461,7 @@ private class FakeUrlResolver(
 private class FakeAdbClient(
   private val result: Result<Unit> = Result.success(Unit),
   private val youtubeLaunchResult: Result<YoutubeLaunchOutcome> = Result.success(YoutubeLaunchOutcome.SENT_TO_SMARTTUBE),
+  private val smartTubePlaybackPositionResult: Result<SmartTubePlaybackPosition?> = Result.success(null),
 ) : AdbClient {
   var lastSmartTubeApkUrl: String? = null
     private set
@@ -434,8 +493,13 @@ private class FakeAdbClient(
   override suspend fun togglePlayPause(host: String, port: Int): Result<Unit> =
     result
 
-  override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> =
-    result
+  var seekToCalled = false
+    private set
+
+  override suspend fun seekTo(host: String, positionMs: Long, port: Int): Result<Unit> {
+    seekToCalled = true
+    return result
+  }
 
   override suspend fun getPlaybackStatus(host: String, port: Int): Result<PlaybackStatus?> =
     Result.success(null)
@@ -444,6 +508,9 @@ private class FakeAdbClient(
     lastMediaKeyCode = keycode
     return result
   }
+
+  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
+    smartTubePlaybackPositionResult
 }
 
 private class FakeTvHostStore(host: String?) : TvHostStore {
@@ -458,4 +525,10 @@ private class FakeSmartTubeReleaseResolver(
   private val apkUrl: String = "https://example.com/smarttube_stable.apk",
 ) : SmartTubeReleaseResolver {
   override suspend fun resolveStableApkUrl(): String = apkUrl
+}
+
+private class FakeYoutubeDurationResolver(
+  private val durationMs: Long? = 213_000L,
+) : YoutubeDurationResolver {
+  override suspend fun resolveDurationMs(videoUrl: String): Long? = durationMs
 }

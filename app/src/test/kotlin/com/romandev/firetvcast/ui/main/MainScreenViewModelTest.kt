@@ -123,6 +123,10 @@ private class FakeAdbClient(private val result: Result<String>) : AdbClient {
     keycode: com.romandev.firetvcast.data.MediaKeyCode,
     port: Int,
   ): Result<Unit> = Result.success(Unit)
+  override suspend fun getSmartTubePlaybackPosition(
+    host: String,
+    port: Int,
+  ): Result<com.romandev.firetvcast.data.SmartTubePlaybackPosition?> = Result.success(null)
 }
 
 private class FakeAdbDeviceDiscovery(private val hosts: List<String>) : AdbDeviceDiscovery {

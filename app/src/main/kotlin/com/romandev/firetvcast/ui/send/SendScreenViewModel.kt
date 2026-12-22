@@ -112,8 +112,21 @@ class SendScreenViewModel(
       if (smartTubePosition != null) {
         if (_state.value != SendState.Idle) return@launch
         controllingSmartTube = true
-        smartTubeDurationMs = null
-        _state.value = SendState.YoutubeSuccess(videoUrl = "", durationAvailable = false, resumed = true)
+        // No hay forma de preguntarle a SmartTube qué URL está reproduciendo ahora mismo, pero el
+        // historial de envíos ya persiste (en disco, sobrevive a cerrar la app) la última URL que
+        // esta misma app mandó con éxito — el enlace de YouTube más reciente ahí es, con la
+        // confianza razonable de que nada más le manda video a esta tele, lo que sigue
+        // reproduciéndose. Si corresponde, se recalcula la duración real exactamente como lo haría
+        // un envío nuevo (ver [sendYoutubeLink]), para que la barra de progreso vuelva a verse
+        // completa en vez de solo el tiempo transcurrido.
+        val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
+        smartTubeDurationMs = lastYoutubeUrl?.let { youtubeDurationResolver.resolveDurationMs(it) }
+        if (_state.value != SendState.Idle) return@launch
+        _state.value = SendState.YoutubeSuccess(
+          videoUrl = lastYoutubeUrl.orEmpty(),
+          durationAvailable = smartTubeDurationMs != null,
+          resumed = true,
+        )
         startSmartTubeStatusPolling(host)
       }
     }

@@ -421,6 +421,34 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_recoversDurationFromLastYoutubeUrlInHistory() = sendScreenTest {
+    // SmartTube no dice que URL esta reproduciendo, pero el historial de envios (persistido en
+    // disco, sobrevive a cerrar la app) si recuerda la ultima que esta misma app mando con exito
+    // - se usa para recalcular la duracion real, igual que lo haria un envio nuevo.
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 15_000L, bufferedPositionMs = 20_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+    )
+    assertEquals(
+      SendState.YoutubeSuccess(
+        videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        durationAvailable = true,
+        resumed = true,
+      ),
+      viewModel.state.value,
+    )
+    assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
+  }
+
+  @Test
   fun init_withTvSelectedButNothingPlaying_staysIdle() = sendScreenTest {
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"))
     assertEquals(SendState.Idle, viewModel.state.value)

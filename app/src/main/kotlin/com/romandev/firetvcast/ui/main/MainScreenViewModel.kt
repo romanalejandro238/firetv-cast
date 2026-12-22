@@ -10,7 +10,6 @@ import com.romandev.firetvcast.data.TvHostStore
 import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbTimeoutException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -91,7 +90,7 @@ class MainScreenViewModel(
     is AdbAuthException ->
       "La tele pidió autorizar esta conexión. Revisa su pantalla, acepta el diálogo (marca " +
         "\"Permitir siempre\") y vuelve a intentar."
-    is AdbTimeoutException, is TimeoutCancellationException ->
+    is AdbTimeoutException ->
       "La tele no respondió a tiempo. Revisa que esté encendida, en la misma red Wi-Fi, y que " +
         "la depuración ADB siga activada, y vuelve a intentar."
     is AdbConnectException ->

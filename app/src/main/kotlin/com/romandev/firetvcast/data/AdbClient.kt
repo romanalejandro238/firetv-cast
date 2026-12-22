@@ -6,7 +6,6 @@ import dadb.Dadb
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 
 interface AdbClient {
   suspend fun testConnection(host: String, port: Int = 5555): Result<String>
@@ -120,17 +119,21 @@ class DefaultAdbClient(context: Context) : AdbClient {
   }
 
   /**
-   * Abre la conexión, corre [block] y la cierra, con un límite de tiempo total: sin esto, una
-   * tele inalcanzable (apagada, IP vieja tras un reinicio, depuración ADB desactivada) puede
-   * dejar el `connect()` del socket colgado mucho más de lo razonable, y la UI ("Probar
-   * conexión") gira para siempre en vez de reportar una falla — confirmado en vivo por Roman.
-   * [CONNECTION_TIMEOUT_MS] da margen de sobra para el caso legítimo de esperar a que el usuario
-   * acepte el diálogo de autorización en la pantalla de la tele.
+   * Abre la conexión, corre [block] y la cierra, con límite de tiempo real: `Dadb.create(...)`
+   * es una llamada bloqueante de `java.net.Socket`, no una función suspendida de Kotlin — un
+   * `withTimeout` de corrutina alrededor de ella no sirve de nada, porque el hilo nunca llega a
+   * un punto de suspensión mientras está bloqueado esperando el socket (confirmado en vivo:
+   * Roman seguía viendo la UI girar para siempre con ese wrapper puesto). El límite real tiene
+   * que dárselo al propio socket: `dadb` ya soporta `connectTimeout`/`socketTimeout` (los pasa a
+   * `Socket.connect(...)`/`setSoTimeout(...)`) y traduce un `SocketTimeoutException` a su propio
+   * [dadb.AdbTimeoutException] — sin pasarlos, el default de la librería es `0` (sin límite).
+   * [CONNECT_TIMEOUT_MS] cubre solo abrir el TCP (la tele ya se sabe alcanzable por el
+   * descubrimiento previo, así que no hace falta mucho margen); [SOCKET_TIMEOUT_MS] cubre toda
+   * lectura posterior, incluyendo esperar a que el usuario acepte el diálogo de autorización en
+   * la pantalla de la tele.
    */
-  private suspend fun <T> withAdb(host: String, port: Int, block: (Dadb) -> T): T =
-    withTimeout(CONNECTION_TIMEOUT_MS) {
-      Dadb.create(host, port, keyPair).use(block)
-    }
+  private fun <T> withAdb(host: String, port: Int, block: (Dadb) -> T): T =
+    Dadb.create(host, port, keyPair, CONNECT_TIMEOUT_MS, SOCKET_TIMEOUT_MS).use(block)
 
   override suspend fun testConnection(host: String, port: Int): Result<String> =
     withContext(Dispatchers.IO) {
@@ -368,9 +371,11 @@ class DefaultAdbClient(context: Context) : AdbClient {
   }
 
   companion object {
-    // Suficiente margen para que el usuario vea y acepte el diálogo de autorización en la
-    // pantalla de la tele (caso legítimo, no un cuelgue) sin dejar la UI girando sin límite.
-    private const val CONNECTION_TIMEOUT_MS = 20_000L
+    // Solo abrir el TCP — la tele ya se sabe alcanzable por el descubrimiento previo.
+    private const val CONNECT_TIMEOUT_MS = 5_000
+    // Cubre cualquier lectura posterior, incluyendo esperar a que el usuario acepte el diálogo
+    // de autorización en la pantalla de la tele (caso legítimo, no un cuelgue).
+    private const val SOCKET_TIMEOUT_MS = 20_000
     private const val RECEIVER_PACKAGE = "com.romandev.firetvcast.receiver"
     private const val RECEIVER_ACTIVITY = ".PlayerActivity"
     private const val RECEIVER_SEEK_ACTION = "com.romandev.firetvcast.receiver.action.SEEK_RELATIVE"

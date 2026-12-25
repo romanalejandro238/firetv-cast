@@ -178,7 +178,8 @@ class BrowserScreenViewModel(
   }
 
   fun saveNavigationState(tabId: Long, bundle: Bundle) {
-    navigationStates[tabId] = bundle
+    // Al cerrar la pestaña activa el WebView se suelta después: no revivir su estado.
+    if (_tabs.value.any { it.id == tabId }) navigationStates[tabId] = bundle
   }
 
   fun navigationStateFor(tabId: Long): Bundle? = navigationStates[tabId]

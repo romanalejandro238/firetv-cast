@@ -49,9 +49,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,8 +100,13 @@ fun BrowserScreen(
   val adblockEnabled by viewModel.adblockEnabled.collectAsStateWithLifecycle()
   val sendDetection by viewModel.sendDetection.collectAsStateWithLifecycle()
 
+  // rememberSaveable: al volver de "Enviar" la pantalla se recompone y no debe abrir otra copia.
+  var openUrlConsumed by rememberSaveable(openUrl) { mutableStateOf(false) }
   LaunchedEffect(openUrl) {
-    if (!openUrl.isNullOrBlank()) viewModel.openInNewTab(openUrl)
+    if (!openUrlConsumed && !openUrl.isNullOrBlank()) {
+      openUrlConsumed = true
+      viewModel.openInNewTab(openUrl)
+    }
   }
 
   val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: return
@@ -415,104 +422,97 @@ private fun BrowserWebView(
   webViewRef: androidx.compose.runtime.MutableState<WebView?>,
   modifier: Modifier = Modifier,
 ) {
-  // El id de la pestaña que el WebView reciclado tiene cargada ahora mismo — lo lee/escribe
-  // `update` (no la composición normal) para decidir si hay que cambiar de pestaña.
-  val loadedTabId = remember { mutableStateOf<Long?>(null) }
-
-  AndroidView(
-    modifier = modifier,
-    factory = { context ->
-      val isDebuggable =
-        (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-      if (isDebuggable) {
-        // Permite inspeccionar el WebView en vivo desde chrome://inspect en una PC conectada por
-        // USB (con depuración USB del teléfono activada) — única forma práctica de ver el DOM/CSS
-        // real que carga un sitio como YouTube en vez de adivinar a partir de capturas de
-        // pantalla. Chequeo directo de FLAG_DEBUGGABLE (no BuildConfig.DEBUG): el módulo tiene
-        // buildConfig = false, y no vale la pena activarlo solo para esto.
-        WebView.setWebContentsDebuggingEnabled(true)
-      }
-      WebView(context).apply {
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        // Sin esto, muchos sitios se renderizan como si fuera escritorio (viewport ancho fijo) y
-        // no se ajustan a la pantalla del teléfono.
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
-        settings.setSupportZoom(true)
-        settings.builtInZoomControls = true
-        settings.displayZoomControls = false
-        settings.mediaPlaybackRequiresUserGesture = false
-        settings.userAgentString = BROWSER_USER_AGENT
-        // Sin esto, WebView hereda el tamaño de letra del sistema (en MIUI suele venir más
-        // grande que el default de Android) y lo aplica *encima* del tamaño que la página ya
-        // calculó para su propio layout responsive — el texto queda más grande de lo que el
-        // diseño de la página esperaba y se corta/encima dentro de contenedores de ancho fijo
-        // (visto en vivo: títulos truncados a 1-2 letras en resultados de búsqueda de YouTube).
-        settings.textZoom = 100
-        webViewRef.value = this
-        webChromeClient = object : WebChromeClient() {
-          override fun onProgressChanged(view: WebView, newProgress: Int) {
-            onProgressChanged(newProgress)
-          }
-
-          override fun onReceivedTitle(view: WebView, title: String?) {
-            loadedTabId.value?.let { onTitleChanged(it, title) }
-          }
+  // Un WebView por pestaña *activa* (sigue habiendo uno solo vivo): al cambiar de id, `key`
+  // suelta el anterior y crea otro. Reutilizar la misma instancia dejaba que los avisos tardíos de
+  // la página saliente se apuntaran a la pestaña entrante y le sobrescribieran la URL.
+  key(tab.id) {
+    AndroidView(
+      modifier = modifier,
+      factory = { context ->
+        val isDebuggable =
+          (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+          // Permite inspeccionar el WebView en vivo desde chrome://inspect en una PC conectada por
+          // USB (con depuración USB del teléfono activada) — única forma práctica de ver el DOM/CSS
+          // real que carga un sitio como YouTube en vez de adivinar a partir de capturas de
+          // pantalla. Chequeo directo de FLAG_DEBUGGABLE (no BuildConfig.DEBUG): el módulo tiene
+          // buildConfig = false, y no vale la pena activarlo solo para esto.
+          WebView.setWebContentsDebuggingEnabled(true)
         }
-        webViewClient = object : WebViewClient() {
-          override fun shouldInterceptRequest(
-            view: WebView,
-            request: WebResourceRequest,
-          ): WebResourceResponse? = interceptRequest(request.url.toString())
+        WebView(context).apply {
+          settings.javaScriptEnabled = true
+          settings.domStorageEnabled = true
+          // Sin esto, muchos sitios se renderizan como si fuera escritorio (viewport ancho fijo) y
+          // no se ajustan a la pantalla del teléfono.
+          settings.useWideViewPort = true
+          settings.loadWithOverviewMode = true
+          settings.setSupportZoom(true)
+          settings.builtInZoomControls = true
+          settings.displayZoomControls = false
+          settings.mediaPlaybackRequiresUserGesture = false
+          settings.userAgentString = BROWSER_USER_AGENT
+          // Sin esto, WebView hereda el tamaño de letra del sistema (en MIUI suele venir más
+          // grande que el default de Android) y lo aplica *encima* del tamaño que la página ya
+          // calculó para su propio layout responsive — el texto queda más grande de lo que el
+          // diseño de la página esperaba y se corta/encima dentro de contenedores de ancho fijo
+          // (visto en vivo: títulos truncados a 1-2 letras en resultados de búsqueda de YouTube).
+          settings.textZoom = 100
+          webViewRef.value = this
+          webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+              onProgressChanged(newProgress)
+            }
 
-          override fun onPageFinished(view: WebView, url: String?) {
-            val id = loadedTabId.value ?: return
-            val finalUrl = url ?: view.url.orEmpty()
-            onNavStateChanged(view.canGoBack(), view.canGoForward())
-            onUrlChanged(finalUrl)
-            // Antes solo doUpdateVisitedHistory actualizaba esto — si una navegación normal (un
-            // link cualquiera) no disparaba ese callback por algún motivo, la URL mostrada en la
-            // barra de direcciones (onUrlChanged, arriba) podía quedar desincronizada de la URL
-            // que el resto de la pantalla (detección de video, "enviar esto a la tele") usa
-            // internamente — visto en vivo: la barra se quedó en una búsqueda de Google mientras
-            // la detección ya operaba sobre la página de destino real.
-            onTabUrlChanged(id, finalUrl)
-            onPageVisited(id, finalUrl, view.title)
+            override fun onReceivedTitle(view: WebView, title: String?) {
+              onTitleChanged(tab.id, title)
+            }
           }
+          webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+              view: WebView,
+              request: WebResourceRequest,
+            ): WebResourceResponse? = interceptRequest(request.url.toString())
 
-          // Se dispara también cuando el sitio cambia su propia URL sin recargar la página
-          // (history.pushState/replaceState) — el caso de YouTube al moverse de la portada a un
-          // video: sin esto, la barra de direcciones y "Enviar esto a la tele" se quedaban con la
-          // URL de la primera carga completa.
-          override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-            val id = loadedTabId.value ?: return
-            val finalUrl = url ?: view.url ?: return
-            if (finalUrl.isBlank()) return
-            onNavStateChanged(view.canGoBack(), view.canGoForward())
-            onUrlChanged(finalUrl)
-            onTabUrlChanged(id, finalUrl)
+            override fun onPageFinished(view: WebView, url: String?) {
+              val finalUrl = url ?: view.url.orEmpty()
+              onNavStateChanged(view.canGoBack(), view.canGoForward())
+              onUrlChanged(finalUrl)
+              // Antes solo doUpdateVisitedHistory actualizaba esto — si una navegación normal (un
+              // link cualquiera) no disparaba ese callback por algún motivo, la URL mostrada en la
+              // barra de direcciones (onUrlChanged, arriba) podía quedar desincronizada de la URL
+              // que el resto de la pantalla (detección de video, "enviar esto a la tele") usa
+              // internamente — visto en vivo: la barra se quedó en una búsqueda de Google mientras
+              // la detección ya operaba sobre la página de destino real.
+              onTabUrlChanged(tab.id, finalUrl)
+              onPageVisited(tab.id, finalUrl, view.title)
+            }
+
+            // Se dispara también cuando el sitio cambia su propia URL sin recargar la página
+            // (history.pushState/replaceState) — el caso de YouTube al moverse de la portada a un
+            // video: sin esto, la barra de direcciones y "Enviar esto a la tele" se quedaban con la
+            // URL de la primera carga completa.
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+              val finalUrl = url ?: view.url ?: return
+              if (finalUrl.isBlank()) return
+              onNavStateChanged(view.canGoBack(), view.canGoForward())
+              onUrlChanged(finalUrl)
+              onTabUrlChanged(tab.id, finalUrl)
+            }
           }
+          val savedState = navigationStateFor(tab.id)
+          if (savedState == null || restoreState(savedState) == null) loadUrl(tab.url)
         }
-      }
-    },
-    update = { webView ->
-      if (loadedTabId.value != tab.id) {
-        loadedTabId.value?.let { previousId ->
-          val bundle = Bundle()
-          webView.saveState(bundle)
-          saveNavigationState(previousId, bundle)
-        }
-        loadedTabId.value = tab.id
-        val savedState = navigationStateFor(tab.id)
-        if (savedState != null) {
-          webView.restoreState(savedState)
-        } else {
-          webView.loadUrl(tab.url)
-        }
-      }
-    },
-  )
+      },
+      onRelease = { webView ->
+        saveNavigationState(tab.id, Bundle().also { webView.saveState(it) })
+        // Sin clientes, una carga pendiente ya no puede avisar nada de esta pestaña.
+        webView.webViewClient = WebViewClient()
+        webView.webChromeClient = null
+        webView.stopLoading()
+        webView.destroy()
+      },
+    )
+  }
 }
 
 private fun normalizeAddress(input: String): String {

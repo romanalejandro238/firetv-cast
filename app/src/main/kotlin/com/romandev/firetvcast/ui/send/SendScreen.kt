@@ -110,6 +110,8 @@ fun SendScreen(
     onSendClick = viewModel::send,
     onChooseServer = viewModel::chooseServer,
     onBackToServerList = viewModel::backToServerList,
+    onConfirmResume = viewModel::confirmResume,
+    onDeclineResume = viewModel::declineResume,
     onSeek = viewModel::seek,
     onSkipOpening = viewModel::skipOpening,
     onAdjustVolume = viewModel::adjustVolume,
@@ -133,6 +135,8 @@ internal fun SendScreen(
   onSendClick: (String) -> Unit = {},
   onChooseServer: (ServerOption) -> Unit = {},
   onBackToServerList: () -> Unit = {},
+  onConfirmResume: () -> Unit = {},
+  onDeclineResume: () -> Unit = {},
   onSeek: (Boolean) -> Unit = {},
   onSkipOpening: () -> Unit = {},
   onAdjustVolume: (Boolean) -> Unit = {},
@@ -220,6 +224,8 @@ internal fun SendScreen(
         canChooseAnotherServer = canChooseAnotherServer,
         onChooseServer = onChooseServer,
         onBackToServerList = onBackToServerList,
+        onConfirmResume = onConfirmResume,
+        onDeclineResume = onDeclineResume,
         onGoToTvSelection = onGoToTvSelection,
       )
 
@@ -551,12 +557,48 @@ private fun StateMessage(
   canChooseAnotherServer: Boolean,
   onChooseServer: (ServerOption) -> Unit,
   onBackToServerList: () -> Unit,
+  onConfirmResume: () -> Unit,
+  onDeclineResume: () -> Unit,
   onGoToTvSelection: () -> Unit,
   clipboardManager: ClipboardManager = LocalClipboardManager.current,
 ) {
   when (state) {
     SendState.Idle -> Unit
     SendState.CheckingResumableSession -> InfoRow("Comprobando si ya hay algo reproduciéndose en la tele...")
+    is SendState.ConfirmResume ->
+      Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Error, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(
+              text = if (state.isYoutube) {
+                "Parece que ya tienes un video de YouTube en reproducción en SmartTube."
+              } else {
+                "Parece que ya tienes un video en reproducción en la tele."
+              },
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+          val estimated = state.estimatedStatus
+          if (estimated != null && estimated.durationMs > 0) {
+            Text(
+              text = "Iba en ${formatMillis(estimated.positionMs)} de ${formatMillis(estimated.durationMs)}.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Text(
+            text = "¿Sigues viendo eso, o vas a enviar algo nuevo?",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onConfirmResume) { Text("Retomar control remoto") }
+            TextButton(onClick = onDeclineResume) { Text("Enviar algo nuevo") }
+          }
+        }
+      }
     SendState.CheckingYoutubeApp -> InfoRow("Buscando SmartTube en la tele...")
     is SendState.YoutubeSuccess ->
       Card(

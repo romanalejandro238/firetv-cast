@@ -404,11 +404,48 @@ class SendScreenViewModelTest {
       ),
     )
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    // No se actúa solo sobre la tele: primero se pregunta (ver confirmResume/declineResume más
+    // abajo) — Roman pidió esto tras un bug real donde la resolución automática reenvió un video
+    // ya terminado en vez de reconocer que había terminado.
+    assertEquals(
+      SendState.ConfirmResume(
+        isYoutube = false,
+        estimatedStatus = PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      ),
+      viewModel.state.value,
+    )
+    assertEquals(null, viewModel.playbackStatus.value)
+
+    viewModel.confirmResume()
+
     assertEquals(SendState.Success(mediaUrl = "", resumed = true), viewModel.state.value)
     assertEquals(
       PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
       viewModel.playbackStatus.value,
     )
+  }
+
+  @Test
+  fun init_withTvSelectedAndReceiverAlreadyPlaying_declineResume_staysIdleAndClearsCheckpoint() = sendScreenTest {
+    val checkpointStore = FakePlaybackCheckpointStore(
+      initial = PlaybackCheckpoint(positionMs = 1_000L, durationMs = 2_000L, isPlaying = true, wallClockMs = 0L),
+    )
+    val adbClient = FakeAdbClient(
+      playbackStatusResult = Result.success(
+        PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = checkpointStore,
+    )
+
+    viewModel.declineResume()
+
+    assertEquals(SendState.Idle, viewModel.state.value)
+    assertEquals(null, viewModel.playbackStatus.value)
+    assertEquals(null, checkpointStore.get())
   }
 
   @Test
@@ -419,6 +456,11 @@ class SendScreenViewModelTest {
       ),
     )
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    assertEquals(true, (viewModel.state.value as? SendState.ConfirmResume)?.isYoutube)
+    assertEquals(null, viewModel.playbackStatus.value)
+
+    viewModel.confirmResume()
+
     assertEquals(
       SendState.YoutubeSuccess(videoUrl = "", durationAvailable = false, resumed = true),
       viewModel.state.value,
@@ -443,6 +485,7 @@ class SendScreenViewModelTest {
       historyStore = historyStore,
       youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
     )
+    viewModel.confirmResume()
     assertEquals(
       SendState.YoutubeSuccess(
         videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -472,6 +515,7 @@ class SendScreenViewModelTest {
       playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
       nowMs = { 30_000L },
     )
+    viewModel.confirmResume()
     assertEquals(90_000L, viewModel.playbackStatus.value?.positionMs)
     assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
   }
@@ -492,6 +536,7 @@ class SendScreenViewModelTest {
       playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
       nowMs = { 600_000L },
     )
+    viewModel.confirmResume()
     assertEquals(213_000L, viewModel.playbackStatus.value?.positionMs)
   }
 
@@ -511,6 +556,7 @@ class SendScreenViewModelTest {
       playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
       nowMs = { 300_000L },
     )
+    viewModel.confirmResume()
     assertEquals(60_000L, viewModel.playbackStatus.value?.positionMs)
   }
 

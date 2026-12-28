@@ -17,6 +17,7 @@ import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
+import com.romandev.firetvcast.data.YoutubeWatchProgressSyncer
 import com.romandev.firetvcast.data.isYoutubeUrl
 import dadb.AdbAuthException
 import dadb.AdbConnectException
@@ -40,6 +41,7 @@ class SendScreenViewModel(
   private val youtubeDurationResolver: YoutubeDurationResolver,
   private val pageTitleResolver: PageTitleResolver,
   private val playbackCheckpointStore: PlaybackCheckpointStore,
+  private val youtubeWatchProgressSyncer: YoutubeWatchProgressSyncer,
   // Inyectable solo para poder probar la extrapolación por reloj sin depender de un sleep real.
   private val nowMs: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
@@ -72,6 +74,11 @@ class SendScreenViewModel(
   // calcular — entonces no hay barra de progreso completa, solo el tiempo transcurrido.
   private var smartTubeDurationMs: Long? = null
   private var smartTubeStatusPollingJob: Job? = null
+
+  // Video de YouTube que se le está mandando a SmartTube ahora mismo (null si no hay ninguno, o si
+  // lo último enviado no fue YouTube) — se usa al salir de esta pantalla (ver [onCleared]) para
+  // pedirle a [youtubeWatchProgressSyncer] que homologue el progreso con la cuenta real.
+  private var currentSmartTubeVideoUrl: String? = null
 
   private val _remoteControlMessage = MutableStateFlow<String?>(null)
 
@@ -209,6 +216,7 @@ class SendScreenViewModel(
       is PendingResume.SmartTube -> {
         controllingSmartTube = true
         smartTubeDurationMs = pending.durationMs
+        currentSmartTubeVideoUrl = pending.videoUrl
         _playbackStatus.value = pending.status
         _state.value = SendState.YoutubeSuccess(
           videoUrl = pending.videoUrl.orEmpty(),
@@ -235,6 +243,11 @@ class SendScreenViewModel(
   }
 
   fun send(url: String) {
+    // Si ya se estaba mandando otro video de YouTube por SmartTube, se homologa su progreso antes
+    // de perder el rastro de cuál era (ver [syncCurrentSmartTubeProgress]/[onCleared]) — si no, un
+    // segundo envío explícito en la misma sesión (sin cerrar la app de por medio) dejaría ese
+    // primer video sin homologar.
+    syncCurrentSmartTubeProgress()
     val trimmedUrl = url.trim()
     val host = tvHostStore.get()
     knownServers = null
@@ -245,6 +258,7 @@ class SendScreenViewModel(
     pendingResume = null
     smartTubeStatusPollingJob?.cancel()
     smartTubeDurationMs = null
+    currentSmartTubeVideoUrl = null
     // Un envío explícito es de un video distinto al que pudiera estar recuperado por checkpoint
     // (ver checkAlreadyPlaying) — se limpia para no arrastrar la posición/duración de otro video
     // si algo vuelve a leer el checkpoint antes de que el primer sondeo de este envío lo refresque.
@@ -269,6 +283,7 @@ class SendScreenViewModel(
             YoutubeLaunchOutcome.SENT_TO_SMARTTUBE -> {
               lastInputUrl?.let { recordHistory(it) }
               controllingSmartTube = true
+              currentSmartTubeVideoUrl = url
               smartTubeDurationMs = youtubeDurationResolver.resolveDurationMs(url)
               _playbackStatus.value = null
               startSmartTubeStatusPolling(host)
@@ -558,6 +573,7 @@ class SendScreenViewModel(
   // no se cancela solo y, bajo UnconfinedTestDispatcher, gira sin fin consumiendo CPU real.
   public override fun onCleared() {
     super.onCleared()
+    syncCurrentSmartTubeProgress()
     statusPollingJob?.cancel()
     smartTubeStatusPollingJob?.cancel()
     // El servicio en primer plano del proxy solo hace falta mientras el usuario está viendo
@@ -565,10 +581,25 @@ class SendScreenViewModel(
     mediaProxyController.stop()
   }
 
+  /** Pide homologar, en la cuenta real de YouTube, el progreso de [currentSmartTubeVideoUrl] (ver
+   * [YoutubeWatchProgressSyncer]) — no bloquea nada de esta pantalla: [YoutubeWatchProgressSyncer
+   * .sync] no es `suspend`, corre en su propio alcance de corrutina, independiente de esta
+   * pantalla (que para cuando esto se llama puede estar cerrándose — ver [onCleared]). "Terminado"
+   * se aproxima con [FINISHED_EPSILON_MS]: no hay una señal explícita de "este video se acabó" por
+   * ADB, solo la posición/duración ya conocidas. */
+  private fun syncCurrentSmartTubeProgress() {
+    val url = currentSmartTubeVideoUrl ?: return
+    val status = _playbackStatus.value ?: return
+    if (!controllingSmartTube || status.durationMs <= 0) return
+    val finished = status.positionMs >= status.durationMs - FINISHED_EPSILON_MS
+    youtubeWatchProgressSyncer.sync(url, status.positionMs, status.durationMs, finished)
+  }
+
   companion object {
     private const val SEEK_STEP_MS = 10_000L
     private const val SKIP_OPENING_MS = 70_000L
     private const val STATUS_POLL_INTERVAL_MS = 1_000L
+    private const val FINISHED_EPSILON_MS = 5_000L
   }
 }
 

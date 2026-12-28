@@ -1,0 +1,146 @@
+package com.romandev.firetvcast.data
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Homologa, en la cuenta real de YouTube, el progreso de un video que se vio con SmartTube.
+ * SmartTube no tiene esa cuenta iniciada (Roman no la metió ahí), así que un video visto completo
+ * en la tele le queda en su cuenta real de YouTube como no visto — idea de Roman: si terminó, que
+ * quede marcado como visto completo; si se detuvo a medias, que quede en esa misma marca de
+ * tiempo, igual que si lo hubiera visto desde el navegador o el celular con esa cuenta.
+ *
+ * Carga la página real de `youtube.com/watch` en un WebView oculto y reproduce de verdad (con el
+ * sonido silenciado) unos segundos en el punto correspondiente. No alcanza con solo mover
+ * `currentTime`: YouTube actualiza el historial/"Continuar viendo" con los pings de progreso que
+ * manda su propio reproductor mientras reproduce de verdad, no por un salto sin más. Para
+ * "completo" se arranca cerca del final y se deja llegar al evento `ended` del `<video>`, la señal
+ * más fuerte que usa YouTube para marcar un video como visto — ver [sync].
+ *
+ * Depende de que la sesión de Google de Roman ya esté iniciada en el WebView de la app (la misma
+ * que usa el navegador integrado — comparten cookies vía `CookieManager`, no hace falta nada
+ * especial acá para eso).
+ *
+ * NOTA DE HONESTIDAD: no se pudo confirmar en vivo contra la cuenta real (haría falta observar el
+ * historial de YouTube cambiar después de correr esto) — el marcado/selectores del reproductor de
+ * YouTube no son un contrato público y pueden cambiar sin aviso. Por diseño nunca lanza ni bloquea
+ * nada más de la app: [sync] no es `suspend` a propósito (dispara y sigue, en su propio alcance de
+ * corrutina, no en el de la pantalla que lo pide — para cuando [sync] se llama, esa pantalla ya se
+ * está cerrando) y cualquier falla se traga en silencio.
+ */
+interface YoutubeWatchProgressSyncer {
+  /**
+   * [positionMs]/[durationMs]: lo último que se sabía de la reproducción en SmartTube.
+   * [finished]: true si se considera que el video ya había terminado (posición pegada al final).
+   */
+  fun sync(videoUrl: String, positionMs: Long, durationMs: Long, finished: Boolean)
+}
+
+class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgressSyncer {
+
+  // Contexto de la aplicación, no de la pantalla que dispara [sync]: esta sincronización sigue
+  // corriendo después de que esa pantalla (y su Activity) ya se cerró.
+  private val appContext = context.applicationContext
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+  override fun sync(videoUrl: String, positionMs: Long, durationMs: Long, finished: Boolean) {
+    if (durationMs <= 0) return
+    val videoId = extractYoutubeVideoId(videoUrl) ?: return
+    scope.launch {
+      runCatching { withTimeoutOrNull(TOTAL_TIMEOUT_MS) { runSync(videoId, positionMs, durationMs, finished) } }
+    }
+  }
+
+  private suspend fun runSync(videoId: String, positionMs: Long, durationMs: Long, finished: Boolean) {
+    // Arranca unos segundos antes del punto real (no justo en él): YouTube necesita que el
+    // reproductor mande al menos un ping de progreso reproduciendo de verdad, un seek solo no
+    // alcanza.
+    val startAtMs = if (finished) {
+      (durationMs - FINISH_LEAD_MS).coerceAtLeast(0L)
+    } else {
+      (positionMs - RESUME_LEAD_MS).coerceAtLeast(0L)
+    }
+    val targetUrl = "https://www.youtube.com/watch?v=$videoId&t=${startAtMs / 1000L}s"
+    val playForMs = if (finished) {
+      (durationMs - startAtMs + PLAY_PAST_END_MS).coerceIn(MIN_PLAY_MS, MAX_PLAY_MS)
+    } else {
+      RESUME_PLAY_MS
+    }
+    withContext(Dispatchers.Main) { loadAndPlay(targetUrl, playForMs) }
+  }
+
+  private suspend fun loadAndPlay(targetUrl: String, playForMs: Long) {
+    suspendCancellableCoroutine<Unit> { continuation ->
+      val mainHandler = Handler(Looper.getMainLooper())
+      val webView = WebView(appContext)
+      webView.settings.javaScriptEnabled = true
+      webView.settings.domStorageEnabled = true
+      val finished = AtomicBoolean(false)
+
+      fun done() {
+        if (!finished.compareAndSet(false, true)) return
+        mainHandler.post {
+          webView.stopLoading()
+          webView.destroy()
+        }
+        if (continuation.isActive) continuation.resume(Unit)
+      }
+
+      webView.webViewClient = object : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String?) {
+          // Silenciado a propósito: esto corre en segundo plano sin que Roman lo esté viendo, no
+          // tiene por qué sonar.
+          view.evaluateJavascript(PLAY_MUTED_JS, null)
+          mainHandler.postDelayed({ done() }, playForMs)
+        }
+      }
+
+      continuation.invokeOnCancellation { done() }
+      mainHandler.post { webView.loadUrl(targetUrl) }
+    }
+  }
+
+  private companion object {
+    const val TOTAL_TIMEOUT_MS = 45_000L
+    const val FINISH_LEAD_MS = 8_000L
+    const val RESUME_LEAD_MS = 5_000L
+    const val PLAY_PAST_END_MS = 4_000L
+    const val RESUME_PLAY_MS = 12_000L
+    const val MIN_PLAY_MS = 6_000L
+    const val MAX_PLAY_MS = 30_000L
+    const val PLAY_MUTED_JS = """
+      (function() {
+        var v = document.querySelector('video');
+        if (v) { v.muted = true; v.play().catch(function() {}); }
+      })()
+    """
+  }
+}
+
+/** `null` si [url] no es un enlace de YouTube reconocible (ver [isYoutubeUrl]) o no trae un id de
+ * video extraíble — cubre tanto `youtube.com/watch?v=<id>` como `youtu.be/<id>`. */
+fun extractYoutubeVideoId(url: String): String? {
+  if (!isYoutubeUrl(url)) return null
+  val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return null
+  val host = uri.host?.lowercase() ?: return null
+  return if (host == "youtu.be") {
+    uri.path?.removePrefix("/")?.takeIf { it.isNotBlank() }
+  } else {
+    uri.query.orEmpty().split('&').firstNotNullOfOrNull { param ->
+      val (key, value) = param.split('=', limit = 2).let { it.getOrElse(0) { "" } to it.getOrElse(1) { "" } }
+      value.takeIf { key == "v" && it.isNotBlank() }
+    }
+  }
+}

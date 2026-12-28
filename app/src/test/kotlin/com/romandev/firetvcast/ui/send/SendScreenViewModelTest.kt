@@ -18,6 +18,7 @@ import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
+import com.romandev.firetvcast.data.YoutubeWatchProgressSyncer
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -498,6 +499,93 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun onCleared_withSmartTubeVideoLeftPartway_syncsThatPositionAsNotFinished() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.onCleared()
+
+    assertEquals(
+      listOf(
+        FakeYoutubeWatchProgressSyncer.Call(
+          videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          positionMs = 60_000L,
+          durationMs = 213_000L,
+          finished = false,
+        ),
+      ),
+      syncer.calls,
+    )
+  }
+
+  @Test
+  fun onCleared_withSmartTubeVideoLeftNearTheEnd_syncsItAsFinished() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.onCleared()
+
+    assertEquals(true, syncer.calls.single().finished)
+  }
+
+  @Test
+  fun send_whileAlreadySendingAnotherSmartTubeVideo_syncsTheOutgoingOneFirst() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.send("https://www.youtube.com/watch?v=otroVideoNuevo")
+
+    assertEquals(
+      FakeYoutubeWatchProgressSyncer.Call(
+        videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        positionMs = 60_000L,
+        durationMs = 213_000L,
+        finished = false,
+      ),
+      syncer.calls.single(),
+    )
+  }
+
+  @Test
   fun init_withTvSelectedAndSmartTubeAlreadyPlaying_recoversPositionFromCheckpointUsingWallClock() = sendScreenTest {
     // dumpsys media_session sigue devolviendo el mismo "position=" crudo de hace 30s de reloj real
     // (SmartTube no empujo ningun evento nuevo desde entonces) - sin el checkpoint, la barra se
@@ -641,6 +729,7 @@ class SendScreenViewModelTest {
     youtubeDurationResolver: YoutubeDurationResolver = FakeYoutubeDurationResolver(),
     pageTitleResolver: PageTitleResolver = FakePageTitleResolver(),
     playbackCheckpointStore: PlaybackCheckpointStore = FakePlaybackCheckpointStore(),
+    youtubeWatchProgressSyncer: YoutubeWatchProgressSyncer = FakeYoutubeWatchProgressSyncer(),
     nowMs: () -> Long = { 0L },
   ) = SendScreenViewModel(
     urlResolver,
@@ -652,8 +741,19 @@ class SendScreenViewModelTest {
     youtubeDurationResolver,
     pageTitleResolver,
     playbackCheckpointStore,
+    youtubeWatchProgressSyncer,
     nowMs,
   ).also { createdViewModels += it }
+}
+
+private class FakeYoutubeWatchProgressSyncer : YoutubeWatchProgressSyncer {
+  data class Call(val videoUrl: String, val positionMs: Long, val durationMs: Long, val finished: Boolean)
+
+  val calls = mutableListOf<Call>()
+
+  override fun sync(videoUrl: String, positionMs: Long, durationMs: Long, finished: Boolean) {
+    calls += Call(videoUrl, positionMs, durationMs, finished)
+  }
 }
 
 private class FakePlaybackCheckpointStore(initial: PlaybackCheckpoint? = null) : PlaybackCheckpointStore {

@@ -72,6 +72,7 @@ import com.romandev.firetvcast.data.HtmlYoutubeDurationResolver
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ServerOption
 import com.romandev.firetvcast.data.WebViewUrlResolver
+import com.romandev.firetvcast.data.WebViewYoutubeWatchProgressSyncer
 import com.romandev.firetvcast.ui.theme.FireTVCastTheme
 
 @Composable
@@ -93,6 +94,7 @@ fun SendScreen(
         HtmlYoutubeDurationResolver(),
         HtmlPageTitleResolver(),
         DefaultPlaybackCheckpointStore(context),
+        WebViewYoutubeWatchProgressSyncer(context),
       )
     }
   },

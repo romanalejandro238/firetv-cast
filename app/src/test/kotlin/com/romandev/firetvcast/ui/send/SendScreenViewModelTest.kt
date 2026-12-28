@@ -532,6 +532,31 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun smartTubePolling_detectsVideoReachedTheEnd_syncsItAsFinishedWithoutLeavingTheScreen() = sendScreenTest {
+    // Caso real reportado por Roman: vio un video completo con SmartTube sin cerrar la app ni
+    // salir de esta pantalla, y no se homologó -- onCleared/send nunca se llamaron, así que hacía
+    // falta detectarlo desde el propio sondeo (ver [SendScreenViewModel.maybeSyncFinishedSmartTubeVideo]).
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+
+    assertEquals(true, syncer.calls.single().finished)
+  }
+
+  @Test
   fun onCleared_withSmartTubeVideoLeftNearTheEnd_syncsItAsFinished() = sendScreenTest {
     val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
     val adbClient = FakeAdbClient(
@@ -551,6 +576,9 @@ class SendScreenViewModelTest {
 
     viewModel.onCleared()
 
+    // No se duplica: ya se había homologado como terminado desde el propio sondeo (ver el test de
+    // arriba), onCleared no debe pedirlo una segunda vez.
+    assertEquals(1, syncer.calls.size)
     assertEquals(true, syncer.calls.single().finished)
   }
 

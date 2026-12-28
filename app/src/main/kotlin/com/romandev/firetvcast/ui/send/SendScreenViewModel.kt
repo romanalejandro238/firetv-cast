@@ -76,9 +76,16 @@ class SendScreenViewModel(
   private var smartTubeStatusPollingJob: Job? = null
 
   // Video de YouTube que se le está mandando a SmartTube ahora mismo (null si no hay ninguno, o si
-  // lo último enviado no fue YouTube) — se usa al salir de esta pantalla (ver [onCleared]) para
-  // pedirle a [youtubeWatchProgressSyncer] que homologue el progreso con la cuenta real.
+  // lo último enviado no fue YouTube) — se usa para pedirle a [youtubeWatchProgressSyncer] que
+  // homologue el progreso con la cuenta real, tanto en cuanto el sondeo detecta que terminó (ver
+  // [startSmartTubeStatusPolling]) como al salir de esta pantalla sin que haya terminado (ver
+  // [onCleared]/[send]).
   private var currentSmartTubeVideoUrl: String? = null
+
+  // Para no pedir la homologación de "terminado" una y otra vez en cada tick del sondeo mientras
+  // el video se queda quieto en el final — ver [maybeSyncSmartTubeProgress]. Se reinicia cada vez
+  // que arranca un video nuevo.
+  private var finishedSyncDone = false
 
   private val _remoteControlMessage = MutableStateFlow<String?>(null)
 
@@ -217,6 +224,7 @@ class SendScreenViewModel(
         controllingSmartTube = true
         smartTubeDurationMs = pending.durationMs
         currentSmartTubeVideoUrl = pending.videoUrl
+        finishedSyncDone = false
         _playbackStatus.value = pending.status
         _state.value = SendState.YoutubeSuccess(
           videoUrl = pending.videoUrl.orEmpty(),
@@ -244,10 +252,10 @@ class SendScreenViewModel(
 
   fun send(url: String) {
     // Si ya se estaba mandando otro video de YouTube por SmartTube, se homologa su progreso antes
-    // de perder el rastro de cuál era (ver [syncCurrentSmartTubeProgress]/[onCleared]) — si no, un
+    // de perder el rastro de cuál era (ver [syncOnLeavingSmartTubeVideo]/[onCleared]) — si no, un
     // segundo envío explícito en la misma sesión (sin cerrar la app de por medio) dejaría ese
     // primer video sin homologar.
-    syncCurrentSmartTubeProgress()
+    syncOnLeavingSmartTubeVideo()
     val trimmedUrl = url.trim()
     val host = tvHostStore.get()
     knownServers = null
@@ -259,6 +267,7 @@ class SendScreenViewModel(
     smartTubeStatusPollingJob?.cancel()
     smartTubeDurationMs = null
     currentSmartTubeVideoUrl = null
+    finishedSyncDone = false
     // Un envío explícito es de un video distinto al que pudiera estar recuperado por checkpoint
     // (ver checkAlreadyPlaying) — se limpia para no arrastrar la posición/duración de otro video
     // si algo vuelve a leer el checkpoint antes de que el primer sondeo de este envío lo refresque.
@@ -284,6 +293,7 @@ class SendScreenViewModel(
               lastInputUrl?.let { recordHistory(it) }
               controllingSmartTube = true
               currentSmartTubeVideoUrl = url
+              finishedSyncDone = false
               smartTubeDurationMs = youtubeDurationResolver.resolveDurationMs(url)
               _playbackStatus.value = null
               startSmartTubeStatusPolling(host)
@@ -458,6 +468,10 @@ class SendScreenViewModel(
               ?: extrapolatedPositionMs
             val status = PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
             playbackCheckpointStore.set(PlaybackCheckpoint(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, now))
+            // En cuanto el sondeo mismo detecta que el video llegó al final no hace falta esperar a
+            // que Roman salga de esta pantalla (ver [maybeSyncFinishedSmartTubeVideo]) — si no, un
+            // video visto completo sin cerrar la app ni mandar otro se queda sin homologar nunca.
+            maybeSyncFinishedSmartTubeVideo(status)
             status
           }
         }
@@ -573,7 +587,10 @@ class SendScreenViewModel(
   // no se cancela solo y, bajo UnconfinedTestDispatcher, gira sin fin consumiendo CPU real.
   public override fun onCleared() {
     super.onCleared()
-    syncCurrentSmartTubeProgress()
+    // Por si se sale de esta pantalla con un video a medias (no terminado — eso ya se homologa
+    // solo desde el sondeo, ver [maybeSyncFinishedSmartTubeVideo]) — para que esa posición también
+    // quede reflejada en la cuenta real en vez de perderse.
+    syncOnLeavingSmartTubeVideo()
     statusPollingJob?.cancel()
     smartTubeStatusPollingJob?.cancel()
     // El servicio en primer plano del proxy solo hace falta mientras el usuario está viendo
@@ -581,13 +598,31 @@ class SendScreenViewModel(
     mediaProxyController.stop()
   }
 
-  /** Pide homologar, en la cuenta real de YouTube, el progreso de [currentSmartTubeVideoUrl] (ver
-   * [YoutubeWatchProgressSyncer]) — no bloquea nada de esta pantalla: [YoutubeWatchProgressSyncer
-   * .sync] no es `suspend`, corre en su propio alcance de corrutina, independiente de esta
-   * pantalla (que para cuando esto se llama puede estar cerrándose — ver [onCleared]). "Terminado"
-   * se aproxima con [FINISHED_EPSILON_MS]: no hay una señal explícita de "este video se acabó" por
-   * ADB, solo la posición/duración ya conocidas. */
-  private fun syncCurrentSmartTubeProgress() {
+  /** Llamado desde cada tick del sondeo de SmartTube ([startSmartTubeStatusPolling]): en cuanto
+   * detecta que el video llegó al final, pide homologar "completo" sin esperar a que Roman salga
+   * de esta pantalla — si no, un video visto completo sin cerrar la app ni mandar otro se queda
+   * sin homologar para siempre (confirmado en vivo: Roman vio uno completo sin salir de la
+   * pantalla y no se homologó). Solo reacciona a esa transición una vez ([finishedSyncDone]): no
+   * dispara un WebView nuevo en cada tick mientras el video sigue a medias — eso, si hace falta
+   * (se sale de esta pantalla antes de que termine), lo cubre [syncOnLeavingSmartTubeVideo].
+   *
+   * "Terminado" se aproxima con [FINISHED_EPSILON_MS]: no hay una señal explícita de "este video
+   * se acabó" por ADB, solo la posición/duración ya conocidas. */
+  private fun maybeSyncFinishedSmartTubeVideo(status: PlaybackStatus) {
+    if (finishedSyncDone) return
+    val url = currentSmartTubeVideoUrl ?: return
+    if (!controllingSmartTube || status.durationMs <= 0) return
+    if (status.positionMs < status.durationMs - FINISHED_EPSILON_MS) return
+    finishedSyncDone = true
+    youtubeWatchProgressSyncer.sync(url, status.positionMs, status.durationMs, finished = true)
+  }
+
+  /** Llamado al salir de esta pantalla ([onCleared]) o al mandar otro video ([send]) mientras uno
+   * de YouTube seguía en curso por SmartTube: homologa la posición en la que se quedó, terminado o
+   * no. Si ya se homologó como terminado desde el sondeo ([maybeSyncFinishedSmartTubeVideo]) no
+   * hace falta pedirlo de nuevo. */
+  private fun syncOnLeavingSmartTubeVideo() {
+    if (finishedSyncDone) return
     val url = currentSmartTubeVideoUrl ?: return
     val status = _playbackStatus.value ?: return
     if (!controllingSmartTube || status.durationMs <= 0) return

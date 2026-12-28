@@ -4,6 +4,8 @@ import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PageTitleResolver
+import com.romandev.firetvcast.data.PlaybackCheckpoint
+import com.romandev.firetvcast.data.PlaybackCheckpointStore
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ReceiverInstallOutcome
 import com.romandev.firetvcast.data.ResolveOutcome
@@ -22,6 +24,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -374,6 +377,9 @@ class SendScreenViewModelTest {
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       adbClient = adbClient,
       youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      // La extrapolación ahora usa el reloj de pared real, no un conteo de sondeos - se ata al
+      // reloj virtual del propio TestScope para que avance junto con advanceTimeBy.
+      nowMs = { currentTime },
     )
     viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assertEquals(15_000L, viewModel.playbackStatus.value?.positionMs)
@@ -446,6 +452,66 @@ class SendScreenViewModelTest {
       viewModel.state.value,
     )
     assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_recoversPositionFromCheckpointUsingWallClock() = sendScreenTest {
+    // dumpsys media_session sigue devolviendo el mismo "position=" crudo de hace 30s de reloj real
+    // (SmartTube no empujo ningun evento nuevo desde entonces) - sin el checkpoint, la barra se
+    // veria en esos 30s viejos en vez de reflejar que el video siguio avanzando. El checkpoint
+    // propio (guardado en el ultimo sondeo antes de cerrar la app) si sabe cuanto tiempo real paso.
+    val checkpoint = PlaybackCheckpoint(positionMs = 60_000L, durationMs = 213_000L, isPlaying = true, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 65_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 30_000L },
+    )
+    assertEquals(90_000L, viewModel.playbackStatus.value?.positionMs)
+    assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_checkpointPositionCapsAtDuration() = sendScreenTest {
+    // Si el checkpoint es muy viejo (ej. la app estuvo cerrada mas tiempo que lo que le quedaba al
+    // video), la extrapolacion no debe pasarse de la duracion real.
+    val checkpoint = PlaybackCheckpoint(positionMs = 200_000L, durationMs = 213_000L, isPlaying = true, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 200_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 600_000L },
+    )
+    assertEquals(213_000L, viewModel.playbackStatus.value?.positionMs)
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_checkpointNotExtrapolatedWhenPaused() = sendScreenTest {
+    // Si el checkpoint dice que estaba en pausa, no se debe sumar tiempo transcurrido - un video
+    // en pausa no avanza solo mientras la app estuvo cerrada.
+    val checkpoint = PlaybackCheckpoint(positionMs = 60_000L, durationMs = 213_000L, isPlaying = false, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 65_000L, isPlaying = false),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 300_000L },
+    )
+    assertEquals(60_000L, viewModel.playbackStatus.value?.positionMs)
   }
 
   @Test
@@ -528,6 +594,8 @@ class SendScreenViewModelTest {
     smartTubeReleaseResolver: SmartTubeReleaseResolver = FakeSmartTubeReleaseResolver(),
     youtubeDurationResolver: YoutubeDurationResolver = FakeYoutubeDurationResolver(),
     pageTitleResolver: PageTitleResolver = FakePageTitleResolver(),
+    playbackCheckpointStore: PlaybackCheckpointStore = FakePlaybackCheckpointStore(),
+    nowMs: () -> Long = { 0L },
   ) = SendScreenViewModel(
     urlResolver,
     adbClient,
@@ -537,7 +605,20 @@ class SendScreenViewModelTest {
     smartTubeReleaseResolver,
     youtubeDurationResolver,
     pageTitleResolver,
+    playbackCheckpointStore,
+    nowMs,
   ).also { createdViewModels += it }
+}
+
+private class FakePlaybackCheckpointStore(initial: PlaybackCheckpoint? = null) : PlaybackCheckpointStore {
+  private var checkpoint: PlaybackCheckpoint? = initial
+  override fun get(): PlaybackCheckpoint? = checkpoint
+  override fun set(checkpoint: PlaybackCheckpoint) {
+    this.checkpoint = checkpoint
+  }
+  override fun clear() {
+    checkpoint = null
+  }
 }
 
 private class FakePageTitleResolver(private val title: String? = null) : PageTitleResolver {

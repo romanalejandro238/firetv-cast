@@ -6,6 +6,8 @@ import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PageTitleResolver
+import com.romandev.firetvcast.data.PlaybackCheckpoint
+import com.romandev.firetvcast.data.PlaybackCheckpointStore
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
@@ -37,6 +39,9 @@ class SendScreenViewModel(
   private val smartTubeReleaseResolver: SmartTubeReleaseResolver,
   private val youtubeDurationResolver: YoutubeDurationResolver,
   private val pageTitleResolver: PageTitleResolver,
+  private val playbackCheckpointStore: PlaybackCheckpointStore,
+  // Inyectable solo para poder probar la extrapolación por reloj sin depender de un sleep real.
+  private val nowMs: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
   val tvHost: String? get() = tvHostStore.get()
@@ -88,20 +93,23 @@ class SendScreenViewModel(
   /**
    * Al entrar a esta pantalla (ej. tras cerrar y reabrir la app) puede que ya haya algo
    * reproduciéndose en la tele de un envío anterior, en vez de que el usuario vaya a enviar algo
-   * nuevo — se revisa antes de mostrar el formulario, para caer directo en el control remoto. Se
-   * consulta primero el receptor propio (`getPlaybackStatus`, no-op si no tiene nada cargado) y,
-   * si no hay nada ahí, SmartTube (`getSmartTubePlaybackPosition`); ninguna de las dos reporta
-   * error si simplemente no hay nada reproduciéndose, solo `null`.
+   * nuevo — se revisa antes de mostrar el formulario, para caer directo en el control remoto, con
+   * [SendState.CheckingResumableSession] mientras tanto (antes se quedaba sin ningún aviso, como
+   * si no estuviera pasando nada). Se consulta primero el receptor propio (`getPlaybackStatus`,
+   * no-op si no tiene nada cargado) y, si no hay nada ahí, SmartTube
+   * (`getSmartTubePlaybackPosition`); ninguna de las dos reporta error si simplemente no hay nada
+   * reproduciéndose, solo `null`.
    *
-   * No se pisa un envío que ya esté en curso: si para cuando esta consulta (async) termina
-   * [send] ya cambió el estado (ej. por un enlace compartido en [initialUrl]), se descarta el
-   * resultado en vez de sobreescribirlo.
+   * No se pisa un envío que ya esté en curso: si para cuando esta consulta (async) termina [send]
+   * ya cambió el estado (ej. por un enlace compartido en [initialUrl]), se descarta el resultado
+   * en vez de sobreescribirlo.
    */
   private fun checkAlreadyPlaying(host: String) {
+    _state.value = SendState.CheckingResumableSession
     viewModelScope.launch {
       val receiverStatus = adbClient.getPlaybackStatus(host).getOrNull()
       if (receiverStatus != null) {
-        if (_state.value != SendState.Idle) return@launch
+        if (_state.value != SendState.CheckingResumableSession) return@launch
         controllingSmartTube = false
         _playbackStatus.value = receiverStatus
         _state.value = SendState.Success(mediaUrl = "", resumed = true)
@@ -109,37 +117,61 @@ class SendScreenViewModel(
         return@launch
       }
       val smartTubePosition = adbClient.getSmartTubePlaybackPosition(host).getOrNull()
-      if (smartTubePosition != null) {
-        if (_state.value != SendState.Idle) return@launch
-        controllingSmartTube = true
-        // No hay forma de preguntarle a SmartTube qué URL está reproduciendo ahora mismo, pero el
-        // historial de envíos ya persiste (en disco, sobrevive a cerrar la app) la última URL que
-        // esta misma app mandó con éxito — el enlace de YouTube más reciente ahí es, con la
-        // confianza razonable de que nada más le manda video a esta tele, lo que sigue
-        // reproduciéndose. Si corresponde, se recalcula la duración real exactamente como lo haría
-        // un envío nuevo (ver [sendYoutubeLink]), para que la barra de progreso vuelva a verse
-        // completa en vez de solo el tiempo transcurrido.
-        val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
+      if (smartTubePosition == null) {
+        if (_state.value == SendState.CheckingResumableSession) _state.value = SendState.Idle
+        return@launch
+      }
+      if (_state.value != SendState.CheckingResumableSession) return@launch
+      controllingSmartTube = true
+      // dumpsys media_session no sirve por sí solo para recuperar la posición real: SmartTube
+      // solo empuja un "position=" fresco en eventos reales (play/pausa/seek), así que si el
+      // video lleva reproduciéndose sin interrupciones, ese valor puede llevar igual de tiempo sin
+      // refrescarse — usarlo tal cual hacía que la barra "volviera a 0:00" al retomar, con el video
+      // ya avanzado de verdad. Se prefiere el checkpoint propio (ver [PlaybackCheckpointStore]),
+      // guardado en cada sondeo mientras esta pantalla estuvo abierta la última vez, y se
+      // extrapola con el reloj de este teléfono (no el de la tele, que no es comparable).
+      val checkpoint = playbackCheckpointStore.get()
+      val recoveryNowMs = nowMs()
+      val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
+      val resumedPlaybackStatus: PlaybackStatus
+      if (checkpoint != null) {
+        val elapsedSincePersistedMs = (recoveryNowMs - checkpoint.wallClockMs).coerceAtLeast(0L)
+        val extrapolatedPositionMs = checkpoint.positionMs + if (checkpoint.isPlaying) elapsedSincePersistedMs else 0L
+        val cappedPositionMs = checkpoint.durationMs
+          .takeIf { it > 0 }
+          ?.let { extrapolatedPositionMs.coerceAtMost(it) }
+          ?: extrapolatedPositionMs
+        smartTubeDurationMs = checkpoint.durationMs.takeIf { it > 0 }
+        resumedPlaybackStatus =
+          PlaybackStatus(cappedPositionMs, checkpoint.durationMs, smartTubePosition.isPlaying, smartTubePosition.bufferedPositionMs)
+      } else {
+        // Sin checkpoint todavía (ej. primera vez tras actualizar la app) — se recae en el
+        // comportamiento anterior: duración recalculada desde el historial, posición cruda de
+        // dumpsys tal cual (puede verse en 0:00 si lleva rato sin refrescarse, pero no es peor que
+        // antes de este cambio).
         smartTubeDurationMs = lastYoutubeUrl?.let { youtubeDurationResolver.resolveDurationMs(it) }
-        if (_state.value != SendState.Idle) return@launch
-        // Se usa de una vez el positionMs/bufferedPositionMs/isPlaying ya obtenidos arriba (no se
-        // descartan) — si no, playbackStatus se queda en null (su valor inicial) hasta el primer
-        // sondeo de startSmartTubeStatusPolling, que hace su propia consulta nueva: esa ventana se
-        // veía como "la barra vuelve a 0:00" al entrar, sobre todo porque resolveDurationMs (HTTP)
-        // tarda más que una consulta ADB y la alargaba.
-        _playbackStatus.value = PlaybackStatus(
+        if (_state.value != SendState.CheckingResumableSession) return@launch
+        resumedPlaybackStatus = PlaybackStatus(
           smartTubePosition.positionMs,
           smartTubeDurationMs ?: 0L,
           smartTubePosition.isPlaying,
           smartTubePosition.bufferedPositionMs,
         )
-        _state.value = SendState.YoutubeSuccess(
-          videoUrl = lastYoutubeUrl.orEmpty(),
-          durationAvailable = smartTubeDurationMs != null,
-          resumed = true,
-        )
-        startSmartTubeStatusPolling(host)
       }
+      _playbackStatus.value = resumedPlaybackStatus
+      _state.value = SendState.YoutubeSuccess(
+        videoUrl = lastYoutubeUrl.orEmpty(),
+        durationAvailable = smartTubeDurationMs != null,
+        resumed = true,
+      )
+      // Se ancla lastRawObservedAtMs retrocediendo desde recoveryNowMs lo que ya se extrapoló
+      // (resumedPlaybackStatus.positionMs - smartTubePosition.positionMs), para que el primer
+      // sondeo real siga extrapolando desde ahí en vez de reiniciar.
+      startSmartTubeStatusPolling(
+        host,
+        knownRawPositionMs = smartTubePosition.positionMs,
+        knownRawObservedAtMs = recoveryNowMs - (resumedPlaybackStatus.positionMs - smartTubePosition.positionMs),
+      )
     }
   }
 
@@ -153,6 +185,10 @@ class SendScreenViewModel(
     controllingSmartTube = false
     smartTubeStatusPollingJob?.cancel()
     smartTubeDurationMs = null
+    // Un envío explícito es de un video distinto al que pudiera estar recuperado por checkpoint
+    // (ver checkAlreadyPlaying) — se limpia para no arrastrar la posición/duración de otro video
+    // si algo vuelve a leer el checkpoint antes de que el primer sondeo de este envío lo refresque.
+    playbackCheckpointStore.clear()
     when {
       host == null -> _state.value = SendState.NoTvSelected
       !looksLikeHttpUrl(trimmedUrl) -> _state.value = SendState.InvalidUrl
@@ -316,25 +352,38 @@ class SendScreenViewModel(
    * que usa `PlaybackStateCompat.getPosition()` en Android con `position`/`lastPositionUpdateTime`,
    * solo que aquí no se expone ese segundo dato por `dumpsys`, así que se aproxima con nuestro
    * propio intervalo de sondeo en su lugar. */
-  private fun startSmartTubeStatusPolling(host: String) {
+  /**
+   * Extrapola con el reloj de pared real ([nowMs]) en vez de contar sondeos: así, un primer
+   * sondeo que llegue casi de inmediato tras [checkAlreadyPlaying] (seedeado con
+   * [knownRawPositionMs]/[knownRawObservedAtMs], lo que ya se mostraba al retomar una sesión) no
+   * suma de golpe un intervalo entero de más solo porque el valor crudo seguía siendo el mismo —
+   * solo suma el tiempo que de verdad pasó desde que ese valor se observó.
+   */
+  private fun startSmartTubeStatusPolling(
+    host: String,
+    knownRawPositionMs: Long? = null,
+    knownRawObservedAtMs: Long? = null,
+  ) {
     smartTubeStatusPollingJob?.cancel()
     smartTubeStatusPollingJob = viewModelScope.launch {
-      var lastRawPositionMs: Long? = null
-      var elapsedSinceRawMs = 0L
+      var lastRawPositionMs: Long? = knownRawPositionMs
+      var lastRawObservedAtMs = knownRawObservedAtMs ?: nowMs()
       while (isActive) {
         adbClient.getSmartTubePlaybackPosition(host).onSuccess { position ->
           _playbackStatus.value = position?.let {
+            val now = nowMs()
             if (it.positionMs != lastRawPositionMs) {
               lastRawPositionMs = it.positionMs
-              elapsedSinceRawMs = 0L
-            } else if (it.isPlaying) {
-              elapsedSinceRawMs += STATUS_POLL_INTERVAL_MS
+              lastRawObservedAtMs = now
             }
+            val elapsedSinceRawMs = if (it.isPlaying) (now - lastRawObservedAtMs).coerceAtLeast(0L) else 0L
             val extrapolatedPositionMs = it.positionMs + elapsedSinceRawMs
             val cappedPositionMs = smartTubeDurationMs
               ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
               ?: extrapolatedPositionMs
-            PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
+            val status = PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
+            playbackCheckpointStore.set(PlaybackCheckpoint(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, now))
+            status
           }
         }
         delay(STATUS_POLL_INTERVAL_MS)
@@ -465,6 +514,11 @@ class SendScreenViewModel(
 
 sealed interface SendState {
   object Idle : SendState
+
+  /** Comprobando si ya hay algo reproduciéndose en la tele de un envío anterior (ver
+   * [SendScreenViewModel.checkAlreadyPlaying]), antes de mostrar el formulario para enviar algo
+   * nuevo. */
+  object CheckingResumableSession : SendState
   object Resolving : SendState
   data class TryingServer(val server: ServerOption) : SendState
   data class Sending(val mediaUrl: String) : SendState

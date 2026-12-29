@@ -87,6 +87,18 @@ class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgress
       val webView = WebView(appContext)
       webView.settings.javaScriptEnabled = true
       webView.settings.domStorageEnabled = true
+      // Sin esto, el WebView bloquea cualquier <video>.play() que no venga de un gesto real del
+      // usuario -- que es justo lo que [PLAY_MUTED_JS] dispara desde JS, sin que Roman haya tocado
+      // nada. El bloqueo no tira ningún error (la promesa de play() solo se rechaza en silencio,
+      // y el .catch() de [PLAY_MUTED_JS] se la traga) -- probable causa real de que esto nunca
+      // homologara nada contra la cuenta real de YouTube (confirmado en vivo por Roman: la app ya
+      // no se queda en blanco, pero el progreso tampoco se refleja en YouTube).
+      webView.settings.mediaPlaybackRequiresUserGesture = false
+      // Mismo user-agent de Chrome móvil que ya usa el navegador integrado y WebViewUrlResolver: el
+      // user-agent por defecto de Android WebView trae la marca "; wv" que varios servicios de
+      // Google detectan para servir una UI reducida -- ya confirmado como problema real para otros
+      // WebView de este mismo proyecto (ver BrowserScreen.BROWSER_USER_AGENT).
+      webView.settings.userAgentString = CHROME_MOBILE_USER_AGENT
       val finished = AtomicBoolean(false)
 
       fun done() {
@@ -120,10 +132,27 @@ class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgress
     const val RESUME_PLAY_MS = 12_000L
     const val MIN_PLAY_MS = 6_000L
     const val MAX_PLAY_MS = 30_000L
+    const val CHROME_MOBILE_USER_AGENT =
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    // Reintenta por un rato: onPageFinished dispara cuando el HTML inicial terminó de cargar, pero
+    // YouTube arma su reproductor (y el <video> real) con JS después de eso -- un solo intento
+    // inmediato puede encontrar el DOM todavía sin él.
     const val PLAY_MUTED_JS = """
       (function() {
-        var v = document.querySelector('video');
-        if (v) { v.muted = true; v.play().catch(function() {}); }
+        var tries = 0;
+        var timer = setInterval(function() {
+          tries++;
+          var v = document.querySelector('video');
+          if (v) {
+            clearInterval(timer);
+            v.muted = true;
+            var p = v.play();
+            if (p && p.catch) { p.catch(function() {}); }
+          } else if (tries >= 20) {
+            clearInterval(timer);
+          }
+        }, 250);
       })()
     """
   }

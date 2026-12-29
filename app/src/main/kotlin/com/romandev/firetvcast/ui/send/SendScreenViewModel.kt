@@ -455,29 +455,57 @@ class SendScreenViewModel(
       var lastRawObservedAtMs = knownRawObservedAtMs ?: nowMs()
       while (isActive) {
         adbClient.getSmartTubePlaybackPosition(host).onSuccess { position ->
-          _playbackStatus.value = position?.let {
-            val now = nowMs()
-            if (it.positionMs != lastRawPositionMs) {
-              lastRawPositionMs = it.positionMs
-              lastRawObservedAtMs = now
+          if (position == null) {
+            // SmartTube ya no reporta una sesión activa. Si todavía no había ninguna (el video
+            // apenas está arrancando), no es nada raro: se sigue sondeando igual. Pero si ya hubo
+            // una, lo más probable es que el video haya terminado y el reproductor se haya cerrado
+            // solo — antes esto borraba playbackStatus a null en este mismo tick, lo que dejaba la
+            // pantalla en 0:00/--:-- como si nunca se hubiera mandado nada, y de paso impedía
+            // homologar "terminado" al salir (syncOnLeavingSmartTubeVideo necesita playbackStatus
+            // != null) — confirmado en vivo por Roman: terminó un video y no se homologó nada en
+            // su cuenta real de YouTube.
+            if (_playbackStatus.value != null) {
+              handleSmartTubeSessionEnded()
+              return@launch
             }
-            val elapsedSinceRawMs = if (it.isPlaying) (now - lastRawObservedAtMs).coerceAtLeast(0L) else 0L
-            val extrapolatedPositionMs = it.positionMs + elapsedSinceRawMs
-            val cappedPositionMs = smartTubeDurationMs
-              ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
-              ?: extrapolatedPositionMs
-            val status = PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
-            playbackCheckpointStore.set(PlaybackCheckpoint(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, now))
-            // En cuanto el sondeo mismo detecta que el video llegó al final no hace falta esperar a
-            // que Roman salga de esta pantalla (ver [maybeSyncFinishedSmartTubeVideo]) — si no, un
-            // video visto completo sin cerrar la app ni mandar otro se queda sin homologar nunca.
-            maybeSyncFinishedSmartTubeVideo(status)
-            status
+            return@onSuccess
           }
+          val now = nowMs()
+          if (position.positionMs != lastRawPositionMs) {
+            lastRawPositionMs = position.positionMs
+            lastRawObservedAtMs = now
+          }
+          val elapsedSinceRawMs = if (position.isPlaying) (now - lastRawObservedAtMs).coerceAtLeast(0L) else 0L
+          val extrapolatedPositionMs = position.positionMs + elapsedSinceRawMs
+          val cappedPositionMs = smartTubeDurationMs
+            ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
+            ?: extrapolatedPositionMs
+          val status = PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, position.isPlaying, position.bufferedPositionMs)
+          playbackCheckpointStore.set(PlaybackCheckpoint(cappedPositionMs, smartTubeDurationMs ?: 0L, position.isPlaying, now))
+          // En cuanto el sondeo mismo detecta que el video llegó al final no hace falta esperar a
+          // que Roman salga de esta pantalla (ver [maybeSyncFinishedSmartTubeVideo]) — si no, un
+          // video visto completo sin cerrar la app ni mandar otro se queda sin homologar nunca.
+          maybeSyncFinishedSmartTubeVideo(status)
+          _playbackStatus.value = status
         }
         delay(STATUS_POLL_INTERVAL_MS)
       }
     }
+  }
+
+  /** SmartTube dejó de reportar una sesión activa después de que sí la hubo — ver el comentario en
+   * [startSmartTubeStatusPolling]. Congela lo último conocido en vez de borrarlo a null (para que
+   * la pantalla no se vea como si nada se hubiera mandado) y le pide a
+   * [syncOnLeavingSmartTubeVideo] homologar con eso, por si el sondeo no llegó a detectar la
+   * transición a "terminado" antes de que la sesión desapareciera (ej. SmartTube cierra el
+   * reproductor apenas termina, antes del siguiente tick). El sondeo ya no tiene nada más que
+   * consultar, así que no sigue (ver [startSmartTubeStatusPolling]: esto corre justo antes de un
+   * `return@launch`). */
+  private fun handleSmartTubeSessionEnded() {
+    val status = _playbackStatus.value ?: return
+    _playbackStatus.value = status.copy(isPlaying = false)
+    syncOnLeavingSmartTubeVideo()
+    finishedSyncDone = true
   }
 
   private fun resolveAndSend(host: String, url: String) {

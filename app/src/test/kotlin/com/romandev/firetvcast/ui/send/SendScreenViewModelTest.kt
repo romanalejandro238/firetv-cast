@@ -557,6 +557,81 @@ class SendScreenViewModelTest {
   }
 
   @Test
+  fun smartTubePolling_sessionDisappearsRightAfterFinishing_keepsLastKnownStatusInsteadOfGoingBlank() = sendScreenTest {
+    // Bug real reportado por Roman: tras terminar un video con SmartTube, la pantalla volvía a
+    // verse en 0:00/--:--, como si nunca se hubiera mandado nada. SmartTube cierra su reproductor
+    // solo al terminar, así que dumpsys media_session deja de reportar cualquier sesión -- el
+    // sondeo tomaba ese `null` tal cual y borraba playbackStatus con él.
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val nearTheEnd = Result.success(
+      SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+    )
+    val adbClient = FakeAdbClient(
+      // Índice 0: consulta de checkAlreadyPlaying (init). Índice 1: primer tick del sondeo tras
+      // confirmResume (detecta "terminado" y homologa). Índice 2: siguiente tick, ya sin sesión.
+      smartTubePlaybackPositionResults = listOf(nearTheEnd, nearTheEnd, Result.success(null)),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+    assertEquals(true, syncer.calls.single().finished)
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+
+    // No se borra a null (lo que dejaría la pantalla en 0:00/--:--) ni se homologa una segunda vez
+    // (ya se había homologado como terminado desde el tick anterior).
+    assertEquals(false, viewModel.playbackStatus.value == null)
+    assertEquals(1, syncer.calls.size)
+  }
+
+  @Test
+  fun smartTubePolling_sessionDisappearsBeforeReachingTheEnd_stillSyncsLastKnownPosition() = sendScreenTest {
+    // Variante del bug de arriba: si SmartTube cierra la sesión antes de que el sondeo llegue a
+    // ver una posición lo bastante cerca del final, maybeSyncFinishedSmartTubeVideo nunca dispara
+    // -- sin el fix, esa homologación se perdía para siempre (la pantalla además se veía en blanco).
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val partway = Result.success(
+      SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+    )
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResults = listOf(partway, partway, Result.success(null)),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+    assertEquals(true, syncer.calls.isEmpty())
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+
+    assertEquals(false, viewModel.playbackStatus.value == null)
+    assertEquals(
+      FakeYoutubeWatchProgressSyncer.Call(
+        videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        positionMs = 60_000L,
+        durationMs = 213_000L,
+        finished = false,
+      ),
+      syncer.calls.single(),
+    )
+  }
+
+  @Test
   fun onCleared_withSmartTubeVideoLeftNearTheEnd_syncsItAsFinished() = sendScreenTest {
     val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
     val adbClient = FakeAdbClient(
@@ -836,8 +911,15 @@ private class FakeAdbClient(
   private val result: Result<Unit> = Result.success(Unit),
   private val youtubeLaunchResult: Result<YoutubeLaunchOutcome> = Result.success(YoutubeLaunchOutcome.SENT_TO_SMARTTUBE),
   private val smartTubePlaybackPositionResult: Result<SmartTubePlaybackPosition?> = Result.success(null),
+  // Para simular que SmartTube deja de reportar sesión a la mitad del sondeo (ej. el video
+  // terminó y el reproductor se cerró solo) — ver
+  // [smartTubePolling_sessionDisappearsAfterPlaying_freezesLastKnownStatusAndSyncsOnLeaving]. Si
+  // se da, cada llamada a [getSmartTubePlaybackPosition] consume el siguiente resultado de la
+  // lista; al agotarse, se repite el último.
+  private val smartTubePlaybackPositionResults: List<Result<SmartTubePlaybackPosition?>>? = null,
   private val playbackStatusResult: Result<PlaybackStatus?> = Result.success(null),
 ) : AdbClient {
+  private var smartTubePlaybackPositionCallCount = 0
   var lastSmartTubeApkUrl: String? = null
     private set
   var lastMediaKeyCode: MediaKeyCode? = null
@@ -884,8 +966,12 @@ private class FakeAdbClient(
     return result
   }
 
-  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
-    smartTubePlaybackPositionResult
+  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> {
+    val results = smartTubePlaybackPositionResults ?: return smartTubePlaybackPositionResult
+    val index = smartTubePlaybackPositionCallCount.coerceAtMost(results.size - 1)
+    smartTubePlaybackPositionCallCount++
+    return results[index]
+  }
 
   override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
     Result.success(ReceiverInstallOutcome.ALREADY_INSTALLED)

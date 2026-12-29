@@ -4,6 +4,8 @@ import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PageTitleResolver
+import com.romandev.firetvcast.data.PlaybackCheckpoint
+import com.romandev.firetvcast.data.PlaybackCheckpointStore
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ReceiverInstallOutcome
 import com.romandev.firetvcast.data.ResolveOutcome
@@ -16,12 +18,14 @@ import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
+import com.romandev.firetvcast.data.YoutubeWatchProgressSyncer
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -374,6 +378,9 @@ class SendScreenViewModelTest {
       tvHostStore = FakeTvHostStore("192.168.1.3"),
       adbClient = adbClient,
       youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      // La extrapolación ahora usa el reloj de pared real, no un conteo de sondeos - se ata al
+      // reloj virtual del propio TestScope para que avance junto con advanceTimeBy.
+      nowMs = { currentTime },
     )
     viewModel.send("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assertEquals(15_000L, viewModel.playbackStatus.value?.positionMs)
@@ -398,11 +405,48 @@ class SendScreenViewModelTest {
       ),
     )
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    // No se actúa solo sobre la tele: primero se pregunta (ver confirmResume/declineResume más
+    // abajo) — Roman pidió esto tras un bug real donde la resolución automática reenvió un video
+    // ya terminado en vez de reconocer que había terminado.
+    assertEquals(
+      SendState.ConfirmResume(
+        isYoutube = false,
+        estimatedStatus = PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      ),
+      viewModel.state.value,
+    )
+    assertEquals(null, viewModel.playbackStatus.value)
+
+    viewModel.confirmResume()
+
     assertEquals(SendState.Success(mediaUrl = "", resumed = true), viewModel.state.value)
     assertEquals(
       PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
       viewModel.playbackStatus.value,
     )
+  }
+
+  @Test
+  fun init_withTvSelectedAndReceiverAlreadyPlaying_declineResume_staysIdleAndClearsCheckpoint() = sendScreenTest {
+    val checkpointStore = FakePlaybackCheckpointStore(
+      initial = PlaybackCheckpoint(positionMs = 1_000L, durationMs = 2_000L, isPlaying = true, wallClockMs = 0L),
+    )
+    val adbClient = FakeAdbClient(
+      playbackStatusResult = Result.success(
+        PlaybackStatus(positionMs = 30_000L, durationMs = 120_000L, isPlaying = true, bufferedPositionMs = 40_000L),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = checkpointStore,
+    )
+
+    viewModel.declineResume()
+
+    assertEquals(SendState.Idle, viewModel.state.value)
+    assertEquals(null, viewModel.playbackStatus.value)
+    assertEquals(null, checkpointStore.get())
   }
 
   @Test
@@ -413,6 +457,11 @@ class SendScreenViewModelTest {
       ),
     )
     val viewModel = buildViewModel(tvHostStore = FakeTvHostStore("192.168.1.3"), adbClient = adbClient)
+    assertEquals(true, (viewModel.state.value as? SendState.ConfirmResume)?.isYoutube)
+    assertEquals(null, viewModel.playbackStatus.value)
+
+    viewModel.confirmResume()
+
     assertEquals(
       SendState.YoutubeSuccess(videoUrl = "", durationAvailable = false, resumed = true),
       viewModel.state.value,
@@ -437,6 +486,7 @@ class SendScreenViewModelTest {
       historyStore = historyStore,
       youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
     )
+    viewModel.confirmResume()
     assertEquals(
       SendState.YoutubeSuccess(
         videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -446,6 +496,259 @@ class SendScreenViewModelTest {
       viewModel.state.value,
     )
     assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
+  }
+
+  @Test
+  fun onCleared_withSmartTubeVideoLeftPartway_syncsThatPositionAsNotFinished() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.onCleared()
+
+    assertEquals(
+      listOf(
+        FakeYoutubeWatchProgressSyncer.Call(
+          videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          positionMs = 60_000L,
+          durationMs = 213_000L,
+          finished = false,
+        ),
+      ),
+      syncer.calls,
+    )
+  }
+
+  @Test
+  fun smartTubePolling_detectsVideoReachedTheEnd_syncsItAsFinishedWithoutLeavingTheScreen() = sendScreenTest {
+    // Caso real reportado por Roman: vio un video completo con SmartTube sin cerrar la app ni
+    // salir de esta pantalla, y no se homologó -- onCleared/send nunca se llamaron, así que hacía
+    // falta detectarlo desde el propio sondeo (ver [SendScreenViewModel.maybeSyncFinishedSmartTubeVideo]).
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+
+    assertEquals(true, syncer.calls.single().finished)
+  }
+
+  @Test
+  fun smartTubePolling_sessionDisappearsRightAfterFinishing_keepsLastKnownStatusInsteadOfGoingBlank() = sendScreenTest {
+    // Bug real reportado por Roman: tras terminar un video con SmartTube, la pantalla volvía a
+    // verse en 0:00/--:--, como si nunca se hubiera mandado nada. SmartTube cierra su reproductor
+    // solo al terminar, así que dumpsys media_session deja de reportar cualquier sesión -- el
+    // sondeo tomaba ese `null` tal cual y borraba playbackStatus con él.
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val nearTheEnd = Result.success(
+      SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+    )
+    val adbClient = FakeAdbClient(
+      // Índice 0: consulta de checkAlreadyPlaying (init). Índice 1: primer tick del sondeo tras
+      // confirmResume (detecta "terminado" y homologa). Índice 2: siguiente tick, ya sin sesión.
+      smartTubePlaybackPositionResults = listOf(nearTheEnd, nearTheEnd, Result.success(null)),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+    assertEquals(true, syncer.calls.single().finished)
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+
+    // No se borra a null (lo que dejaría la pantalla en 0:00/--:--) ni se homologa una segunda vez
+    // (ya se había homologado como terminado desde el tick anterior).
+    assertEquals(false, viewModel.playbackStatus.value == null)
+    assertEquals(1, syncer.calls.size)
+  }
+
+  @Test
+  fun smartTubePolling_sessionDisappearsBeforeReachingTheEnd_stillSyncsLastKnownPosition() = sendScreenTest {
+    // Variante del bug de arriba: si SmartTube cierra la sesión antes de que el sondeo llegue a
+    // ver una posición lo bastante cerca del final, maybeSyncFinishedSmartTubeVideo nunca dispara
+    // -- sin el fix, esa homologación se perdía para siempre (la pantalla además se veía en blanco).
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val partway = Result.success(
+      SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+    )
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResults = listOf(partway, partway, Result.success(null)),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+
+    viewModel.confirmResume()
+    assertEquals(true, syncer.calls.isEmpty())
+
+    advanceTimeBy(1_000L)
+    runCurrent()
+
+    assertEquals(false, viewModel.playbackStatus.value == null)
+    assertEquals(
+      FakeYoutubeWatchProgressSyncer.Call(
+        videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        positionMs = 60_000L,
+        durationMs = 213_000L,
+        finished = false,
+      ),
+      syncer.calls.single(),
+    )
+  }
+
+  @Test
+  fun onCleared_withSmartTubeVideoLeftNearTheEnd_syncsItAsFinished() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 211_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.onCleared()
+
+    // No se duplica: ya se había homologado como terminado desde el propio sondeo (ver el test de
+    // arriba), onCleared no debe pedirlo una segunda vez.
+    assertEquals(1, syncer.calls.size)
+    assertEquals(true, syncer.calls.single().finished)
+  }
+
+  @Test
+  fun send_whileAlreadySendingAnotherSmartTubeVideo_syncsTheOutgoingOneFirst() = sendScreenTest {
+    val historyStore = FakeSendHistoryStore().apply { add("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "titulo") }
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 70_000L, isPlaying = true),
+      ),
+    )
+    val syncer = FakeYoutubeWatchProgressSyncer()
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      historyStore = historyStore,
+      youtubeDurationResolver = FakeYoutubeDurationResolver(durationMs = 213_000L),
+      youtubeWatchProgressSyncer = syncer,
+    )
+    viewModel.confirmResume()
+
+    viewModel.send("https://www.youtube.com/watch?v=otroVideoNuevo")
+
+    assertEquals(
+      FakeYoutubeWatchProgressSyncer.Call(
+        videoUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        positionMs = 60_000L,
+        durationMs = 213_000L,
+        finished = false,
+      ),
+      syncer.calls.single(),
+    )
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_recoversPositionFromCheckpointUsingWallClock() = sendScreenTest {
+    // dumpsys media_session sigue devolviendo el mismo "position=" crudo de hace 30s de reloj real
+    // (SmartTube no empujo ningun evento nuevo desde entonces) - sin el checkpoint, la barra se
+    // veria en esos 30s viejos en vez de reflejar que el video siguio avanzando. El checkpoint
+    // propio (guardado en el ultimo sondeo antes de cerrar la app) si sabe cuanto tiempo real paso.
+    val checkpoint = PlaybackCheckpoint(positionMs = 60_000L, durationMs = 213_000L, isPlaying = true, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 65_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 30_000L },
+    )
+    viewModel.confirmResume()
+    assertEquals(90_000L, viewModel.playbackStatus.value?.positionMs)
+    assertEquals(213_000L, viewModel.playbackStatus.value?.durationMs)
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_checkpointPositionCapsAtDuration() = sendScreenTest {
+    // Si el checkpoint es muy viejo (ej. la app estuvo cerrada mas tiempo que lo que le quedaba al
+    // video), la extrapolacion no debe pasarse de la duracion real.
+    val checkpoint = PlaybackCheckpoint(positionMs = 200_000L, durationMs = 213_000L, isPlaying = true, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 200_000L, bufferedPositionMs = 213_000L, isPlaying = true),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 600_000L },
+    )
+    viewModel.confirmResume()
+    assertEquals(213_000L, viewModel.playbackStatus.value?.positionMs)
+  }
+
+  @Test
+  fun init_withTvSelectedAndSmartTubeAlreadyPlaying_checkpointNotExtrapolatedWhenPaused() = sendScreenTest {
+    // Si el checkpoint dice que estaba en pausa, no se debe sumar tiempo transcurrido - un video
+    // en pausa no avanza solo mientras la app estuvo cerrada.
+    val checkpoint = PlaybackCheckpoint(positionMs = 60_000L, durationMs = 213_000L, isPlaying = false, wallClockMs = 0L)
+    val adbClient = FakeAdbClient(
+      smartTubePlaybackPositionResult = Result.success(
+        SmartTubePlaybackPosition(positionMs = 60_000L, bufferedPositionMs = 65_000L, isPlaying = false),
+      ),
+    )
+    val viewModel = buildViewModel(
+      tvHostStore = FakeTvHostStore("192.168.1.3"),
+      adbClient = adbClient,
+      playbackCheckpointStore = FakePlaybackCheckpointStore(initial = checkpoint),
+      nowMs = { 300_000L },
+    )
+    viewModel.confirmResume()
+    assertEquals(60_000L, viewModel.playbackStatus.value?.positionMs)
   }
 
   @Test
@@ -528,6 +831,9 @@ class SendScreenViewModelTest {
     smartTubeReleaseResolver: SmartTubeReleaseResolver = FakeSmartTubeReleaseResolver(),
     youtubeDurationResolver: YoutubeDurationResolver = FakeYoutubeDurationResolver(),
     pageTitleResolver: PageTitleResolver = FakePageTitleResolver(),
+    playbackCheckpointStore: PlaybackCheckpointStore = FakePlaybackCheckpointStore(),
+    youtubeWatchProgressSyncer: YoutubeWatchProgressSyncer = FakeYoutubeWatchProgressSyncer(),
+    nowMs: () -> Long = { 0L },
   ) = SendScreenViewModel(
     urlResolver,
     adbClient,
@@ -537,7 +843,31 @@ class SendScreenViewModelTest {
     smartTubeReleaseResolver,
     youtubeDurationResolver,
     pageTitleResolver,
+    playbackCheckpointStore,
+    youtubeWatchProgressSyncer,
+    nowMs,
   ).also { createdViewModels += it }
+}
+
+private class FakeYoutubeWatchProgressSyncer : YoutubeWatchProgressSyncer {
+  data class Call(val videoUrl: String, val positionMs: Long, val durationMs: Long, val finished: Boolean)
+
+  val calls = mutableListOf<Call>()
+
+  override fun sync(videoUrl: String, positionMs: Long, durationMs: Long, finished: Boolean) {
+    calls += Call(videoUrl, positionMs, durationMs, finished)
+  }
+}
+
+private class FakePlaybackCheckpointStore(initial: PlaybackCheckpoint? = null) : PlaybackCheckpointStore {
+  private var checkpoint: PlaybackCheckpoint? = initial
+  override fun get(): PlaybackCheckpoint? = checkpoint
+  override fun set(checkpoint: PlaybackCheckpoint) {
+    this.checkpoint = checkpoint
+  }
+  override fun clear() {
+    checkpoint = null
+  }
 }
 
 private class FakePageTitleResolver(private val title: String? = null) : PageTitleResolver {
@@ -581,8 +911,15 @@ private class FakeAdbClient(
   private val result: Result<Unit> = Result.success(Unit),
   private val youtubeLaunchResult: Result<YoutubeLaunchOutcome> = Result.success(YoutubeLaunchOutcome.SENT_TO_SMARTTUBE),
   private val smartTubePlaybackPositionResult: Result<SmartTubePlaybackPosition?> = Result.success(null),
+  // Para simular que SmartTube deja de reportar sesión a la mitad del sondeo (ej. el video
+  // terminó y el reproductor se cerró solo) — ver
+  // [smartTubePolling_sessionDisappearsAfterPlaying_freezesLastKnownStatusAndSyncsOnLeaving]. Si
+  // se da, cada llamada a [getSmartTubePlaybackPosition] consume el siguiente resultado de la
+  // lista; al agotarse, se repite el último.
+  private val smartTubePlaybackPositionResults: List<Result<SmartTubePlaybackPosition?>>? = null,
   private val playbackStatusResult: Result<PlaybackStatus?> = Result.success(null),
 ) : AdbClient {
+  private var smartTubePlaybackPositionCallCount = 0
   var lastSmartTubeApkUrl: String? = null
     private set
   var lastMediaKeyCode: MediaKeyCode? = null
@@ -629,8 +966,12 @@ private class FakeAdbClient(
     return result
   }
 
-  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> =
-    smartTubePlaybackPositionResult
+  override suspend fun getSmartTubePlaybackPosition(host: String, port: Int): Result<SmartTubePlaybackPosition?> {
+    val results = smartTubePlaybackPositionResults ?: return smartTubePlaybackPositionResult
+    val index = smartTubePlaybackPositionCallCount.coerceAtMost(results.size - 1)
+    smartTubePlaybackPositionCallCount++
+    return results[index]
+  }
 
   override suspend fun installReceiver(host: String, receiverApkUrl: String, port: Int): Result<ReceiverInstallOutcome> =
     Result.success(ReceiverInstallOutcome.ALREADY_INSTALLED)

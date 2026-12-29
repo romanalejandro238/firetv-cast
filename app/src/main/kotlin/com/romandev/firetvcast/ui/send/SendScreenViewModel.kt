@@ -6,6 +6,8 @@ import com.romandev.firetvcast.data.AdbClient
 import com.romandev.firetvcast.data.MediaKeyCode
 import com.romandev.firetvcast.data.MediaProxyController
 import com.romandev.firetvcast.data.PageTitleResolver
+import com.romandev.firetvcast.data.PlaybackCheckpoint
+import com.romandev.firetvcast.data.PlaybackCheckpointStore
 import com.romandev.firetvcast.data.PlaybackStatus
 import com.romandev.firetvcast.data.ResolveOutcome
 import com.romandev.firetvcast.data.SendHistoryStore
@@ -15,6 +17,7 @@ import com.romandev.firetvcast.data.TvHostStore
 import com.romandev.firetvcast.data.UrlResolver
 import com.romandev.firetvcast.data.YoutubeDurationResolver
 import com.romandev.firetvcast.data.YoutubeLaunchOutcome
+import com.romandev.firetvcast.data.YoutubeWatchProgressSyncer
 import com.romandev.firetvcast.data.isYoutubeUrl
 import dadb.AdbAuthException
 import dadb.AdbConnectException
@@ -37,6 +40,10 @@ class SendScreenViewModel(
   private val smartTubeReleaseResolver: SmartTubeReleaseResolver,
   private val youtubeDurationResolver: YoutubeDurationResolver,
   private val pageTitleResolver: PageTitleResolver,
+  private val playbackCheckpointStore: PlaybackCheckpointStore,
+  private val youtubeWatchProgressSyncer: YoutubeWatchProgressSyncer,
+  // Inyectable solo para poder probar la extrapolación por reloj sin depender de un sleep real.
+  private val nowMs: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
   val tvHost: String? get() = tvHostStore.get()
@@ -68,6 +75,18 @@ class SendScreenViewModel(
   private var smartTubeDurationMs: Long? = null
   private var smartTubeStatusPollingJob: Job? = null
 
+  // Video de YouTube que se le está mandando a SmartTube ahora mismo (null si no hay ninguno, o si
+  // lo último enviado no fue YouTube) — se usa para pedirle a [youtubeWatchProgressSyncer] que
+  // homologue el progreso con la cuenta real, tanto en cuanto el sondeo detecta que terminó (ver
+  // [startSmartTubeStatusPolling]) como al salir de esta pantalla sin que haya terminado (ver
+  // [onCleared]/[send]).
+  private var currentSmartTubeVideoUrl: String? = null
+
+  // Para no pedir la homologación de "terminado" una y otra vez en cada tick del sondeo mientras
+  // el video se queda quieto en el final — ver [maybeSyncSmartTubeProgress]. Se reinicia cada vez
+  // que arranca un video nuevo.
+  private var finishedSyncDone = false
+
   private val _remoteControlMessage = MutableStateFlow<String?>(null)
 
   /** Mensaje de error de un control remoto (volumen/avance); null si el último intento salió bien. */
@@ -85,65 +104,158 @@ class SendScreenViewModel(
     tvHostStore.get()?.let(::checkAlreadyPlaying)
   }
 
+  // Lo que [checkAlreadyPlaying] detectó como potencialmente en reproducción, a la espera de que
+  // el usuario confirme con [confirmResume] o lo descarte con [declineResume] — ver esos métodos.
+  // No se actúa solo sobre esto: Roman reportó en vivo que la resolución automática (versión
+  // anterior de este código) mandó de vuelta a SmartTube un video de YouTube que ya había
+  // terminado de ver, en el minuto en que se había mandado originalmente, en vez de reconocer que
+  // ya había terminado — prefiere que la app pregunte antes de tocar nada en la tele.
+  private sealed interface PendingResume {
+    data class Receiver(val host: String, val status: PlaybackStatus) : PendingResume
+    data class SmartTube(
+      val host: String,
+      val videoUrl: String?,
+      val durationMs: Long?,
+      val status: PlaybackStatus,
+      val rawPositionMs: Long,
+      val rawObservedAtMs: Long,
+    ) : PendingResume
+  }
+
+  private var pendingResume: PendingResume? = null
+
   /**
    * Al entrar a esta pantalla (ej. tras cerrar y reabrir la app) puede que ya haya algo
    * reproduciéndose en la tele de un envío anterior, en vez de que el usuario vaya a enviar algo
-   * nuevo — se revisa antes de mostrar el formulario, para caer directo en el control remoto. Se
+   * nuevo — se revisa antes de mostrar el formulario, con [SendState.CheckingResumableSession]
+   * mientras tanto (antes se quedaba sin ningún aviso, como si no estuviera pasando nada). Se
    * consulta primero el receptor propio (`getPlaybackStatus`, no-op si no tiene nada cargado) y,
    * si no hay nada ahí, SmartTube (`getSmartTubePlaybackPosition`); ninguna de las dos reporta
    * error si simplemente no hay nada reproduciéndose, solo `null`.
    *
-   * No se pisa un envío que ya esté en curso: si para cuando esta consulta (async) termina
-   * [send] ya cambió el estado (ej. por un enlace compartido en [initialUrl]), se descarta el
-   * resultado en vez de sobreescribirlo.
+   * Si se detecta algo, **no se actúa solo**: se guarda en [pendingResume] y se pasa a
+   * [SendState.ConfirmResume], para que [confirmResume]/[declineResume] decidan qué hacer según
+   * lo que el usuario responda.
+   *
+   * No se pisa un envío que ya esté en curso: si para cuando esta consulta (async) termina [send]
+   * ya cambió el estado (ej. por un enlace compartido en [initialUrl]), se descarta el resultado
+   * en vez de sobreescribirlo.
    */
   private fun checkAlreadyPlaying(host: String) {
+    _state.value = SendState.CheckingResumableSession
     viewModelScope.launch {
       val receiverStatus = adbClient.getPlaybackStatus(host).getOrNull()
       if (receiverStatus != null) {
-        if (_state.value != SendState.Idle) return@launch
-        controllingSmartTube = false
-        _playbackStatus.value = receiverStatus
-        _state.value = SendState.Success(mediaUrl = "", resumed = true)
-        startStatusPolling(host)
+        if (_state.value != SendState.CheckingResumableSession) return@launch
+        pendingResume = PendingResume.Receiver(host, receiverStatus)
+        _state.value = SendState.ConfirmResume(isYoutube = false, estimatedStatus = receiverStatus)
         return@launch
       }
       val smartTubePosition = adbClient.getSmartTubePlaybackPosition(host).getOrNull()
-      if (smartTubePosition != null) {
-        if (_state.value != SendState.Idle) return@launch
-        controllingSmartTube = true
-        // No hay forma de preguntarle a SmartTube qué URL está reproduciendo ahora mismo, pero el
-        // historial de envíos ya persiste (en disco, sobrevive a cerrar la app) la última URL que
-        // esta misma app mandó con éxito — el enlace de YouTube más reciente ahí es, con la
-        // confianza razonable de que nada más le manda video a esta tele, lo que sigue
-        // reproduciéndose. Si corresponde, se recalcula la duración real exactamente como lo haría
-        // un envío nuevo (ver [sendYoutubeLink]), para que la barra de progreso vuelva a verse
-        // completa en vez de solo el tiempo transcurrido.
-        val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
-        smartTubeDurationMs = lastYoutubeUrl?.let { youtubeDurationResolver.resolveDurationMs(it) }
-        if (_state.value != SendState.Idle) return@launch
-        // Se usa de una vez el positionMs/bufferedPositionMs/isPlaying ya obtenidos arriba (no se
-        // descartan) — si no, playbackStatus se queda en null (su valor inicial) hasta el primer
-        // sondeo de startSmartTubeStatusPolling, que hace su propia consulta nueva: esa ventana se
-        // veía como "la barra vuelve a 0:00" al entrar, sobre todo porque resolveDurationMs (HTTP)
-        // tarda más que una consulta ADB y la alargaba.
-        _playbackStatus.value = PlaybackStatus(
+      if (smartTubePosition == null) {
+        if (_state.value == SendState.CheckingResumableSession) _state.value = SendState.Idle
+        return@launch
+      }
+      if (_state.value != SendState.CheckingResumableSession) return@launch
+      // dumpsys media_session no sirve por sí solo para recuperar la posición real: SmartTube
+      // solo empuja un "position=" fresco en eventos reales (play/pausa/seek), así que si el
+      // video lleva reproduciéndose sin interrupciones, ese valor puede llevar igual de tiempo sin
+      // refrescarse — usarlo tal cual hacía que la barra "volviera a 0:00" al retomar, con el video
+      // ya avanzado de verdad. Se prefiere el checkpoint propio (ver [PlaybackCheckpointStore]),
+      // guardado en cada sondeo mientras esta pantalla estuvo abierta la última vez, y se
+      // extrapola con el reloj de este teléfono (no el de la tele, que no es comparable).
+      val checkpoint = playbackCheckpointStore.get()
+      val recoveryNowMs = nowMs()
+      val lastYoutubeUrl = historyStore.getAll().firstOrNull()?.url?.takeIf(::isYoutubeUrl)
+      val resumedDurationMs: Long?
+      val resumedPlaybackStatus: PlaybackStatus
+      if (checkpoint != null) {
+        val elapsedSincePersistedMs = (recoveryNowMs - checkpoint.wallClockMs).coerceAtLeast(0L)
+        val extrapolatedPositionMs = checkpoint.positionMs + if (checkpoint.isPlaying) elapsedSincePersistedMs else 0L
+        val cappedPositionMs = checkpoint.durationMs
+          .takeIf { it > 0 }
+          ?.let { extrapolatedPositionMs.coerceAtMost(it) }
+          ?: extrapolatedPositionMs
+        resumedDurationMs = checkpoint.durationMs.takeIf { it > 0 }
+        resumedPlaybackStatus =
+          PlaybackStatus(cappedPositionMs, checkpoint.durationMs, smartTubePosition.isPlaying, smartTubePosition.bufferedPositionMs)
+      } else {
+        // Sin checkpoint todavía (ej. primera vez tras actualizar la app) — se recae en el
+        // comportamiento anterior: duración recalculada desde el historial, posición cruda de
+        // dumpsys tal cual (puede verse en 0:00 si lleva rato sin refrescarse, pero no es peor que
+        // antes de este cambio).
+        resumedDurationMs = lastYoutubeUrl?.let { youtubeDurationResolver.resolveDurationMs(it) }
+        if (_state.value != SendState.CheckingResumableSession) return@launch
+        resumedPlaybackStatus = PlaybackStatus(
           smartTubePosition.positionMs,
-          smartTubeDurationMs ?: 0L,
+          resumedDurationMs ?: 0L,
           smartTubePosition.isPlaying,
           smartTubePosition.bufferedPositionMs,
         )
+      }
+      pendingResume = PendingResume.SmartTube(
+        host = host,
+        videoUrl = lastYoutubeUrl,
+        durationMs = resumedDurationMs,
+        status = resumedPlaybackStatus,
+        rawPositionMs = smartTubePosition.positionMs,
+        // Se ancla retrocediendo desde recoveryNowMs lo que ya se extrapoló (resumedPlaybackStatus
+        // .positionMs - smartTubePosition.positionMs), para que si se confirma, el primer sondeo
+        // real siga extrapolando desde ahí en vez de reiniciar.
+        rawObservedAtMs = recoveryNowMs - (resumedPlaybackStatus.positionMs - smartTubePosition.positionMs),
+      )
+      _state.value = SendState.ConfirmResume(isYoutube = true, estimatedStatus = resumedPlaybackStatus)
+    }
+  }
+
+  /** El usuario confirmó que sigue viendo lo que [checkAlreadyPlaying] detectó — recién ahora se
+   * actúa sobre la tele: se muestra el control remoto correspondiente y arranca el sondeo. */
+  fun confirmResume() {
+    val pending = pendingResume ?: return
+    pendingResume = null
+    when (pending) {
+      is PendingResume.Receiver -> {
+        controllingSmartTube = false
+        _playbackStatus.value = pending.status
+        _state.value = SendState.Success(mediaUrl = "", resumed = true)
+        startStatusPolling(pending.host)
+      }
+      is PendingResume.SmartTube -> {
+        controllingSmartTube = true
+        smartTubeDurationMs = pending.durationMs
+        currentSmartTubeVideoUrl = pending.videoUrl
+        finishedSyncDone = false
+        _playbackStatus.value = pending.status
         _state.value = SendState.YoutubeSuccess(
-          videoUrl = lastYoutubeUrl.orEmpty(),
-          durationAvailable = smartTubeDurationMs != null,
+          videoUrl = pending.videoUrl.orEmpty(),
+          durationAvailable = pending.durationMs != null,
           resumed = true,
         )
-        startSmartTubeStatusPolling(host)
+        startSmartTubeStatusPolling(
+          pending.host,
+          knownRawPositionMs = pending.rawPositionMs,
+          knownRawObservedAtMs = pending.rawObservedAtMs,
+        )
       }
     }
   }
 
+  /** El usuario dijo que no es lo que sigue viendo (ej. ya terminó ese video) — se descarta sin
+   * tocar la tele, y se limpia el checkpoint para no seguir ofreciendo retomar algo que ya no es
+   * vigente la próxima vez que se abra esta pantalla. */
+  fun declineResume() {
+    pendingResume = null
+    playbackCheckpointStore.clear()
+    _playbackStatus.value = null
+    _state.value = SendState.Idle
+  }
+
   fun send(url: String) {
+    // Si ya se estaba mandando otro video de YouTube por SmartTube, se homologa su progreso antes
+    // de perder el rastro de cuál era (ver [syncOnLeavingSmartTubeVideo]/[onCleared]) — si no, un
+    // segundo envío explícito en la misma sesión (sin cerrar la app de por medio) dejaría ese
+    // primer video sin homologar.
+    syncOnLeavingSmartTubeVideo()
     val trimmedUrl = url.trim()
     val host = tvHostStore.get()
     knownServers = null
@@ -151,8 +263,15 @@ class SendScreenViewModel(
     lastAttemptedServerUrl = null
     lastInputUrl = trimmedUrl
     controllingSmartTube = false
+    pendingResume = null
     smartTubeStatusPollingJob?.cancel()
     smartTubeDurationMs = null
+    currentSmartTubeVideoUrl = null
+    finishedSyncDone = false
+    // Un envío explícito es de un video distinto al que pudiera estar recuperado por checkpoint
+    // (ver checkAlreadyPlaying) — se limpia para no arrastrar la posición/duración de otro video
+    // si algo vuelve a leer el checkpoint antes de que el primer sondeo de este envío lo refresque.
+    playbackCheckpointStore.clear()
     when {
       host == null -> _state.value = SendState.NoTvSelected
       !looksLikeHttpUrl(trimmedUrl) -> _state.value = SendState.InvalidUrl
@@ -173,6 +292,8 @@ class SendScreenViewModel(
             YoutubeLaunchOutcome.SENT_TO_SMARTTUBE -> {
               lastInputUrl?.let { recordHistory(it) }
               controllingSmartTube = true
+              currentSmartTubeVideoUrl = url
+              finishedSyncDone = false
               smartTubeDurationMs = youtubeDurationResolver.resolveDurationMs(url)
               _playbackStatus.value = null
               startSmartTubeStatusPolling(host)
@@ -316,30 +437,75 @@ class SendScreenViewModel(
    * que usa `PlaybackStateCompat.getPosition()` en Android con `position`/`lastPositionUpdateTime`,
    * solo que aquí no se expone ese segundo dato por `dumpsys`, así que se aproxima con nuestro
    * propio intervalo de sondeo en su lugar. */
-  private fun startSmartTubeStatusPolling(host: String) {
+  /**
+   * Extrapola con el reloj de pared real ([nowMs]) en vez de contar sondeos: así, un primer
+   * sondeo que llegue casi de inmediato tras [checkAlreadyPlaying] (seedeado con
+   * [knownRawPositionMs]/[knownRawObservedAtMs], lo que ya se mostraba al retomar una sesión) no
+   * suma de golpe un intervalo entero de más solo porque el valor crudo seguía siendo el mismo —
+   * solo suma el tiempo que de verdad pasó desde que ese valor se observó.
+   */
+  private fun startSmartTubeStatusPolling(
+    host: String,
+    knownRawPositionMs: Long? = null,
+    knownRawObservedAtMs: Long? = null,
+  ) {
     smartTubeStatusPollingJob?.cancel()
     smartTubeStatusPollingJob = viewModelScope.launch {
-      var lastRawPositionMs: Long? = null
-      var elapsedSinceRawMs = 0L
+      var lastRawPositionMs: Long? = knownRawPositionMs
+      var lastRawObservedAtMs = knownRawObservedAtMs ?: nowMs()
       while (isActive) {
         adbClient.getSmartTubePlaybackPosition(host).onSuccess { position ->
-          _playbackStatus.value = position?.let {
-            if (it.positionMs != lastRawPositionMs) {
-              lastRawPositionMs = it.positionMs
-              elapsedSinceRawMs = 0L
-            } else if (it.isPlaying) {
-              elapsedSinceRawMs += STATUS_POLL_INTERVAL_MS
+          if (position == null) {
+            // SmartTube ya no reporta una sesión activa. Si todavía no había ninguna (el video
+            // apenas está arrancando), no es nada raro: se sigue sondeando igual. Pero si ya hubo
+            // una, lo más probable es que el video haya terminado y el reproductor se haya cerrado
+            // solo — antes esto borraba playbackStatus a null en este mismo tick, lo que dejaba la
+            // pantalla en 0:00/--:-- como si nunca se hubiera mandado nada, y de paso impedía
+            // homologar "terminado" al salir (syncOnLeavingSmartTubeVideo necesita playbackStatus
+            // != null) — confirmado en vivo por Roman: terminó un video y no se homologó nada en
+            // su cuenta real de YouTube.
+            if (_playbackStatus.value != null) {
+              handleSmartTubeSessionEnded()
+              return@launch
             }
-            val extrapolatedPositionMs = it.positionMs + elapsedSinceRawMs
-            val cappedPositionMs = smartTubeDurationMs
-              ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
-              ?: extrapolatedPositionMs
-            PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, it.isPlaying, it.bufferedPositionMs)
+            return@onSuccess
           }
+          val now = nowMs()
+          if (position.positionMs != lastRawPositionMs) {
+            lastRawPositionMs = position.positionMs
+            lastRawObservedAtMs = now
+          }
+          val elapsedSinceRawMs = if (position.isPlaying) (now - lastRawObservedAtMs).coerceAtLeast(0L) else 0L
+          val extrapolatedPositionMs = position.positionMs + elapsedSinceRawMs
+          val cappedPositionMs = smartTubeDurationMs
+            ?.let { duration -> extrapolatedPositionMs.coerceAtMost(duration) }
+            ?: extrapolatedPositionMs
+          val status = PlaybackStatus(cappedPositionMs, smartTubeDurationMs ?: 0L, position.isPlaying, position.bufferedPositionMs)
+          playbackCheckpointStore.set(PlaybackCheckpoint(cappedPositionMs, smartTubeDurationMs ?: 0L, position.isPlaying, now))
+          // En cuanto el sondeo mismo detecta que el video llegó al final no hace falta esperar a
+          // que Roman salga de esta pantalla (ver [maybeSyncFinishedSmartTubeVideo]) — si no, un
+          // video visto completo sin cerrar la app ni mandar otro se queda sin homologar nunca.
+          maybeSyncFinishedSmartTubeVideo(status)
+          _playbackStatus.value = status
         }
         delay(STATUS_POLL_INTERVAL_MS)
       }
     }
+  }
+
+  /** SmartTube dejó de reportar una sesión activa después de que sí la hubo — ver el comentario en
+   * [startSmartTubeStatusPolling]. Congela lo último conocido en vez de borrarlo a null (para que
+   * la pantalla no se vea como si nada se hubiera mandado) y le pide a
+   * [syncOnLeavingSmartTubeVideo] homologar con eso, por si el sondeo no llegó a detectar la
+   * transición a "terminado" antes de que la sesión desapareciera (ej. SmartTube cierra el
+   * reproductor apenas termina, antes del siguiente tick). El sondeo ya no tiene nada más que
+   * consultar, así que no sigue (ver [startSmartTubeStatusPolling]: esto corre justo antes de un
+   * `return@launch`). */
+  private fun handleSmartTubeSessionEnded() {
+    val status = _playbackStatus.value ?: return
+    _playbackStatus.value = status.copy(isPlaying = false)
+    syncOnLeavingSmartTubeVideo()
+    finishedSyncDone = true
   }
 
   private fun resolveAndSend(host: String, url: String) {
@@ -449,6 +615,10 @@ class SendScreenViewModel(
   // no se cancela solo y, bajo UnconfinedTestDispatcher, gira sin fin consumiendo CPU real.
   public override fun onCleared() {
     super.onCleared()
+    // Por si se sale de esta pantalla con un video a medias (no terminado — eso ya se homologa
+    // solo desde el sondeo, ver [maybeSyncFinishedSmartTubeVideo]) — para que esa posición también
+    // quede reflejada en la cuenta real en vez de perderse.
+    syncOnLeavingSmartTubeVideo()
     statusPollingJob?.cancel()
     smartTubeStatusPollingJob?.cancel()
     // El servicio en primer plano del proxy solo hace falta mientras el usuario está viendo
@@ -456,15 +626,60 @@ class SendScreenViewModel(
     mediaProxyController.stop()
   }
 
+  /** Llamado desde cada tick del sondeo de SmartTube ([startSmartTubeStatusPolling]): en cuanto
+   * detecta que el video llegó al final, pide homologar "completo" sin esperar a que Roman salga
+   * de esta pantalla — si no, un video visto completo sin cerrar la app ni mandar otro se queda
+   * sin homologar para siempre (confirmado en vivo: Roman vio uno completo sin salir de la
+   * pantalla y no se homologó). Solo reacciona a esa transición una vez ([finishedSyncDone]): no
+   * dispara un WebView nuevo en cada tick mientras el video sigue a medias — eso, si hace falta
+   * (se sale de esta pantalla antes de que termine), lo cubre [syncOnLeavingSmartTubeVideo].
+   *
+   * "Terminado" se aproxima con [FINISHED_EPSILON_MS]: no hay una señal explícita de "este video
+   * se acabó" por ADB, solo la posición/duración ya conocidas. */
+  private fun maybeSyncFinishedSmartTubeVideo(status: PlaybackStatus) {
+    if (finishedSyncDone) return
+    val url = currentSmartTubeVideoUrl ?: return
+    if (!controllingSmartTube || status.durationMs <= 0) return
+    if (status.positionMs < status.durationMs - FINISHED_EPSILON_MS) return
+    finishedSyncDone = true
+    youtubeWatchProgressSyncer.sync(url, status.positionMs, status.durationMs, finished = true)
+  }
+
+  /** Llamado al salir de esta pantalla ([onCleared]) o al mandar otro video ([send]) mientras uno
+   * de YouTube seguía en curso por SmartTube: homologa la posición en la que se quedó, terminado o
+   * no. Si ya se homologó como terminado desde el sondeo ([maybeSyncFinishedSmartTubeVideo]) no
+   * hace falta pedirlo de nuevo. */
+  private fun syncOnLeavingSmartTubeVideo() {
+    if (finishedSyncDone) return
+    val url = currentSmartTubeVideoUrl ?: return
+    val status = _playbackStatus.value ?: return
+    if (!controllingSmartTube || status.durationMs <= 0) return
+    val finished = status.positionMs >= status.durationMs - FINISHED_EPSILON_MS
+    youtubeWatchProgressSyncer.sync(url, status.positionMs, status.durationMs, finished)
+  }
+
   companion object {
     private const val SEEK_STEP_MS = 10_000L
     private const val SKIP_OPENING_MS = 70_000L
     private const val STATUS_POLL_INTERVAL_MS = 1_000L
+    private const val FINISHED_EPSILON_MS = 5_000L
   }
 }
 
 sealed interface SendState {
   object Idle : SendState
+
+  /** Comprobando si ya hay algo reproduciéndose en la tele de un envío anterior (ver
+   * [SendScreenViewModel.checkAlreadyPlaying]), antes de mostrar el formulario para enviar algo
+   * nuevo. */
+  object CheckingResumableSession : SendState
+
+  /** [SendScreenViewModel.checkAlreadyPlaying] detectó algo potencialmente en reproducción, pero
+   * en vez de resolverlo solo se le pregunta al usuario — ver
+   * [SendScreenViewModel.confirmResume]/[SendScreenViewModel.declineResume]. [isYoutube]: si es
+   * SmartTube (true) o el receptor propio (false). [estimatedStatus]: posición/duración estimadas
+   * para mostrar algo de contexto en la pregunta (puede no estar disponible). */
+  data class ConfirmResume(val isYoutube: Boolean, val estimatedStatus: PlaybackStatus?) : SendState
   object Resolving : SendState
   data class TryingServer(val server: ServerOption) : SendState
   data class Sending(val mediaUrl: String) : SendState

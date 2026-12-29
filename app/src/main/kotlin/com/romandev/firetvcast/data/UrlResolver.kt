@@ -124,9 +124,21 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
               view.evaluateJavascript(EXTRACT_SERVERS_JS) { rawResult ->
                 if (finished.get()) return@evaluateJavascript
                 val servers = parseServerOptions(rawResult)
-                // Si no se encuentran servidores, se deja correr: quizás la petición directa
-                // todavía llega antes de que se acabe el tiempo del probe.
-                if (servers.isNotEmpty()) finish(PageProbeResult.Servers(servers))
+                if (servers.isNotEmpty()) {
+                  finish(PageProbeResult.Servers(servers))
+                } else {
+                  // Ni un archivo directo (todavía) ni una lista de servidores en el DOM: varios
+                  // sitios reales (ej. jkanime, "Byse"/anti-bot, "UPNShare"/Turbovio) esconden el
+                  // reproductor detrás de una miniatura con un botón de play superpuesto, y no
+                  // disparan ninguna petición de video real hasta que alguien le hace clic de
+                  // verdad — ver [[Fire TV Cast/Arquitectura/Proveedores de video detectados en
+                  // AnimeFLV]] en el vault. Se simula ese clic (centro de la página y de cualquier
+                  // iframe anidado del mismo origen) para darle una oportunidad a la petición
+                  // directa de aparecer antes de que se acabe el tiempo del probe.
+                  mainHandler.postDelayed({
+                    if (!finished.get()) view.evaluateJavascript(SYNTHETIC_CLICK_JS, null)
+                  }, SYNTHETIC_CLICK_DELAY_MS)
+                }
               }
             }
           }
@@ -163,6 +175,15 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
             val requestUrl = request.url.toString()
             if (looksLikeMedia(request, url, userAgent)) finish(requestUrl)
             return null
+          }
+
+          override fun onPageFinished(view: WebView, finishedUrl: String?) {
+            // Mismo caso que en [probePage]: algunos servidores no piden el video real hasta que
+            // alguien le hace clic de verdad a una miniatura/botón de play superpuesto. Se simula
+            // ese clic para darle una oportunidad a la petición directa de aparecer.
+            mainHandler.postDelayed({
+              if (!finished.get()) view.evaluateJavascript(SYNTHETIC_CLICK_JS, null)
+            }, SYNTHETIC_CLICK_DELAY_MS)
           }
         }
 
@@ -255,9 +276,17 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
     return unquoted.split(SERVER_LIST_SEPARATOR).mapNotNull(::decodeServerOption)
   }
 
-  private fun decodeServerOption(base64Value: String): ServerOption? {
-    val decodedBytes = runCatching { Base64.decode(base64Value, Base64.DEFAULT) }.getOrNull() ?: return null
-    val decodedUrl = String(decodedBytes, Charsets.UTF_8)
+  private fun decodeServerOption(rawValue: String): ServerOption? {
+    // RAW_PREFIX: usado por EXTRACT_SERVERS_JS para un iframe ya resuelto a un dominio externo de
+    // verdad (ej. un proveedor de jkanime anidado dos niveles: jkanime.net -> /jkplayer/<id>
+    // (mismo origen) -> iframe real de un tercero) — no viene codificado en Base64 porque no es un
+    // atributo data-src, es el propio `src` del iframe ya resuelto por el navegador.
+    val decodedUrl = if (rawValue.startsWith(RAW_PREFIX)) {
+      rawValue.removePrefix(RAW_PREFIX)
+    } else {
+      val decodedBytes = runCatching { Base64.decode(rawValue, Base64.DEFAULT) }.getOrNull() ?: return null
+      String(decodedBytes, Charsets.UTF_8)
+    }
     if (!decodedUrl.startsWith("http://", ignoreCase = true) && !decodedUrl.startsWith("https://", ignoreCase = true)) {
       return null
     }
@@ -276,6 +305,11 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
     const val SIGNATURE_PROBE_TIMEOUT_MS = 4_000
     const val SIGNATURE_PROBE_BYTES = 16
     const val SERVER_LIST_SEPARATOR = "|"
+    const val RAW_PREFIX = "RAW:"
+    // A la mitad del tiempo de probe/servidor: deja margen para que la petición real todavía
+    // llegue por sí sola antes del clic simulado (sitios que sí cargan sin interacción), y
+    // suficiente margen después del clic para que la que sí lo necesita alcance a llegar.
+    const val SYNTHETIC_CLICK_DELAY_MS = 4_000L
     // El WebView ya no está disponible para esta segunda pasada (ver [buildResolved]) — un
     // user-agent de navegador móvil normal, igual al que ya se manda en el resto del proyecto.
     const val DEFAULT_USER_AGENT =
@@ -286,16 +320,66 @@ class WebViewUrlResolver(private val context: Context) : UrlResolver {
       ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".json", ".map",
     )
 
-    // Nota: el separador de abajo (|) nunca aparece en Base64, así que no hace falta escapar
-    // nada ni parsear JSON para recuperar la lista.
+    // Nota: el separador de abajo (|) nunca aparece en Base64 ni en una URL en claro (RAW_PREFIX),
+    // así que no hace falta escapar nada ni parsear JSON para recuperar la lista.
+    //
+    // Dos patrones reales, validados en vivo contra varios mirrors de AnimeFLV y jkanime (ver
+    // [[Fire TV Cast/Arquitectura/Proveedores de video detectados en AnimeFLV]] en el vault):
+    // 1. "Dooplay" (tema de WordPress que usa AnimeFLV): los servidores viven en atributos
+    //    data-src codificados en Base64 en el documento principal — ya cubierto arriba.
+    // 2. jkanime (y variantes): cada servidor es un iframe propio, a veces anidado dos niveles
+    //    (jkanime.net -> /jkplayer/<id>, del mismo origen -> iframe real de un tercero) — se
+    //    recorre recursivamente cualquier iframe del mismo origen buscando data-src, y si se llega
+    //    a un iframe de un dominio externo de verdad (contentDocument inaccesible = cross-origin),
+    //    se devuelve su propio `src` en claro con el prefijo RAW_PREFIX. Un iframe cuyo <video>
+    //    interno usa un blob: (Media Source Extensions, sin URL de red real que compartir — visto
+    //    en el servidor propio "Tengu" de jkanime) no aporta nada y se ignora.
     const val EXTRACT_SERVERS_JS = """
       (function() {
         var out = [];
-        document.querySelectorAll('[data-src]').forEach(function(el) {
-          var v = el.getAttribute('data-src');
-          if (v) out.push(v);
-        });
+        function collect(doc, depth) {
+          if (!doc || depth > 4) return;
+          doc.querySelectorAll('[data-src]').forEach(function(el) {
+            var v = el.getAttribute('data-src');
+            if (v) out.push(v);
+          });
+          doc.querySelectorAll('iframe').forEach(function(f) {
+            if (!f.src) return;
+            try {
+              var innerDoc = f.contentDocument;
+              if (innerDoc) {
+                collect(innerDoc, depth + 1);
+              } else {
+                out.push('$RAW_PREFIX' + f.src);
+              }
+            } catch (e) {
+              out.push('$RAW_PREFIX' + f.src);
+            }
+          });
+        }
+        collect(document, 0);
         return out.join('|');
+      })()
+    """
+
+    // Simula un toque en el centro de la página y de cualquier iframe anidado del mismo origen —
+    // varios sitios reales (poster con botón de play superpuesto) no piden el video real hasta que
+    // alguien le hace clic de verdad; ver el comentario donde se usa esta constante.
+    const val SYNTHETIC_CLICK_JS = """
+      (function() {
+        function clickCenter(doc) {
+          try {
+            var el = doc.elementFromPoint(
+              doc.documentElement.clientWidth / 2,
+              doc.documentElement.clientHeight / 2,
+            );
+            if (el) el.click();
+          } catch (e) {}
+        }
+        clickCenter(document);
+        document.querySelectorAll('iframe').forEach(function(f) {
+          try { if (f.contentDocument) clickCenter(f.contentDocument); } catch (e) {}
+        });
       })()
     """
   }

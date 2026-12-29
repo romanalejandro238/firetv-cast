@@ -1,8 +1,10 @@
 package com.romandev.firetvcast.data
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,6 +41,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  * nada más de la app: [sync] no es `suspend` a propósito (dispara y sigue, en su propio alcance de
  * corrutina, no en el de la pantalla que lo pide — para cuando [sync] se llama, esa pantalla ya se
  * está cerrando) y cualquier falla se traga en silencio.
+ *
+ * Complicación real confirmada en vivo (2026-12-29): Roman no tiene YouTube Premium, así que casi
+ * cualquier video real carga con un anuncio (hasta ~30s) antes del contenido real — sin manejarlo,
+ * el anuncio se comía toda la ventana de reproducción y nunca se llegaba a reproducir nada real
+ * (`PLAY_MUTED_JS` ahora espera a que se suelte el anuncio, o lo salta si aparece un botón de
+ * saltar, antes de avisarle a Kotlin que arranque a contar `playForMs` — ver [PlaybackSyncBridge]).
  */
 interface YoutubeWatchProgressSyncer {
   /**
@@ -99,23 +107,41 @@ class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgress
       // Google detectan para servir una UI reducida -- ya confirmado como problema real para otros
       // WebView de este mismo proyecto (ver BrowserScreen.BROWSER_USER_AGENT).
       webView.settings.userAgentString = CHROME_MOBILE_USER_AGENT
+      // Permite inspeccionar este WebView oculto en vivo desde chrome://inspect (mismo mecanismo
+      // que ya usa BrowserScreen) -- Roman no tiene YouTube Premium, así que casi cualquier video
+      // real carga con un anuncio antes, y adivinar a ciegas los selectores de su reproductor sin
+      // poder ver el DOM real en vivo ya costó una vuelta completa de prueba en falso (confirmado
+      // en vivo: el primer intento con user-agent móvil cayó en un anuncio de 30s en m.youtube.com
+      // y nunca llegó a reproducir nada real dentro de la ventana disponible).
+      val isDebuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+      if (isDebuggable) WebView.setWebContentsDebuggingEnabled(true)
       val finished = AtomicBoolean(false)
 
       fun done() {
         if (!finished.compareAndSet(false, true)) return
         mainHandler.post {
           webView.stopLoading()
+          webView.removeJavascriptInterface(JS_BRIDGE_NAME)
           webView.destroy()
         }
         if (continuation.isActive) continuation.resume(Unit)
       }
+
+      // [PLAY_MUTED_JS] espera a que el anuncio (si lo hay) suelte la reproducción real antes de
+      // avisar por acá -- si el tiempo de reproducción real (playForMs) arrancara desde
+      // onPageFinished como antes, un anuncio de 15-30s se comía toda la ventana sin que la
+      // reproducción real llegara siquiera a empezar (confirmado en vivo por Roman: sin esto, no se
+      // reflejaba nada en su cuenta real).
+      webView.addJavascriptInterface(
+        PlaybackSyncBridge { mainHandler.post { if (!finished.get()) mainHandler.postDelayed(::done, playForMs) } },
+        JS_BRIDGE_NAME,
+      )
 
       webView.webViewClient = object : WebViewClient() {
         override fun onPageFinished(view: WebView, url: String?) {
           // Silenciado a propósito: esto corre en segundo plano sin que Roman lo esté viendo, no
           // tiene por qué sonar.
           view.evaluateJavascript(PLAY_MUTED_JS, null)
-          mainHandler.postDelayed({ done() }, playForMs)
         }
       }
 
@@ -124,17 +150,35 @@ class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgress
     }
   }
 
+  /** Puente para que [PLAY_MUTED_JS] le avise a Kotlin cuándo arrancó la reproducción real (tras
+   * esperar/saltar un anuncio, si lo había) -- sin esto, [loadAndPlay] no tiene forma de saber
+   * cuándo empezar a contar `playForMs`. */
+  private class PlaybackSyncBridge(private val onRealPlaybackStarted: () -> Unit) {
+    @JavascriptInterface
+    fun onRealPlaybackStarted() = onRealPlaybackStarted.invoke()
+  }
+
   private companion object {
-    const val TOTAL_TIMEOUT_MS = 45_000L
+    // Espera de anuncio (hasta ~35s, ver PLAY_MUTED_JS) + reproducción real (hasta MAX_PLAY_MS) +
+    // margen de carga.
+    const val TOTAL_TIMEOUT_MS = 90_000L
     const val FINISH_LEAD_MS = 8_000L
     const val RESUME_LEAD_MS = 5_000L
     const val PLAY_PAST_END_MS = 4_000L
     const val RESUME_PLAY_MS = 12_000L
     const val MIN_PLAY_MS = 6_000L
     const val MAX_PLAY_MS = 30_000L
+    const val JS_BRIDGE_NAME = "FiretvCastSync"
     const val CHROME_MOBILE_USER_AGENT =
       "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    // Roman no tiene YouTube Premium: casi cualquier video real carga con un anuncio antes (hasta
+    // ~30s, confirmado en vivo) -- antes de reproducir el video real hay que esperar a que se
+    // suelte (o saltarlo si aparece un botón de saltar). "ad-showing"/"ad-interrupting" en el
+    // contenedor del reproductor es la señal que usa YouTube tanto en el sitio de escritorio como
+    // en el móvil (mismo componente de reproductor en ambos). Los selectores no son contrato
+    // público y pueden cambiar sin aviso -- ver la nota de honestidad de la clase.
+    //
     // Reintenta por un rato: onPageFinished dispara cuando el HTML inicial terminó de cargar, pero
     // YouTube arma su reproductor (y el <video> real) con JS después de eso -- un solo intento
     // inmediato puede encontrar el DOM todavía sin él.
@@ -143,14 +187,25 @@ class WebViewYoutubeWatchProgressSyncer(context: Context) : YoutubeWatchProgress
         var tries = 0;
         var timer = setInterval(function() {
           tries++;
+          var skipBtn = document.querySelector(
+            '.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button'
+          );
+          if (skipBtn) { skipBtn.click(); }
+          var player = document.querySelector('#movie_player, .html5-video-player');
+          var adShowing = player && (
+            player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')
+          );
           var v = document.querySelector('video');
-          if (v) {
+          var giveUp = tries >= 140;
+          if (v && (!adShowing || giveUp)) {
             clearInterval(timer);
             v.muted = true;
             var p = v.play();
             if (p && p.catch) { p.catch(function() {}); }
-          } else if (tries >= 20) {
+            if (window.FiretvCastSync) { window.FiretvCastSync.onRealPlaybackStarted(); }
+          } else if (giveUp) {
             clearInterval(timer);
+            if (window.FiretvCastSync) { window.FiretvCastSync.onRealPlaybackStarted(); }
           }
         }, 250);
       })()
